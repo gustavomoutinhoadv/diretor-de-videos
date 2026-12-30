@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diretor-de-videos"
+version = "0.1.0"
+description = "Robô Diretor de Vídeos com Gemini para edição automática, legendas animadas e enquadramento 9:16 para Instagram Reels e TikTok (pronto para Google Colab + Google Drive)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-genai>=3.8.0",
+    "pydantic>=2.7.0",
+    "opencv-python-headless>=4.9.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+colab = [
+    "mediapipe>=0.10.14",
+    "faster-whisper>=1.1.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+diretor = "diretor_videos.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

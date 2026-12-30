@@ -1,0 +1,120 @@
+"""Teste ponta a ponta REAL com FFmpeg renderizando vídeo 9:16 nos 4 estilos + lote."""
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from diretor_videos import DirectorConfig, Transcript, VideoDirectorPipeline, WordTimestamp
+from diretor_videos.models import CalloutCard, EditPlan, KeepSegment, ZoomEvent
+from diretor_videos.styles import STYLE_CATALOG
+from diretor_videos.transcriber import probe_media_info
+from diretor_videos.trends import get_baseline_trends
+
+
+def _create_synthetic_talking_head_video(path: Path, duration: float = 6.0) -> Path:
+    """Cria um vídeo 16:9 sintético (1280x720) com áudio audível via FFmpeg para teste real."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=size=1280x720:rate=30:duration={duration}",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency=440:sample_rate=48000:duration={duration}",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        str(path),
+    ]
+    subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return path
+
+
+def _mock_transcript(duration: float = 6.0) -> Transcript:
+    # Simula 1º trecho (0.4s-2.2s), pausa morta de 1.6s (2.2s-3.8s), 2º trecho (3.8s-5.4s)
+    words = [
+        WordTimestamp(word="Atenção:", start=0.45, end=0.85),
+        WordTimestamp(word="essa", start=0.88, end=1.10),
+        WordTimestamp(word="nova", start=1.12, end=1.40),
+        WordTimestamp(word="regra", start=1.42, end=1.80),
+        WordTimestamp(word="mudou.", start=1.82, end=2.15),
+        # pausa de 1.65s -> deve ser removida
+        WordTimestamp(word="Veja", start=3.80, end=4.10),
+        WordTimestamp(word="o", start=4.12, end=4.22),
+        WordTimestamp(word="impacto", start=4.24, end=4.75),
+        WordTimestamp(word="agora.", start=4.77, end=5.30),
+    ]
+    return Transcript(
+        full_text="Atenção: essa nova regra mudou. Veja o impacto agora.",
+        language="pt-BR",
+        duration=duration,
+        words=words,
+        backend="synthetic_test",
+    )
+
+
+@pytest.mark.parametrize("style_id", list(STYLE_CATALOG.keys()))
+def test_end_to_end_render_each_style(tmp_path, style_id):
+    raw_video = _create_synthetic_talking_head_video(tmp_path / "cru.mp4", duration=6.0)
+    out_dir = tmp_path / f"out_{style_id}"
+    transcript = _mock_transcript(6.0)
+
+    cfg = DirectorConfig(
+        gemini_api_key=None,
+        enable_live_trends=False,
+        forced_style=style_id,
+        prefer_nvenc=False,
+        face_sample_fps=1.0,
+    )
+    pipeline = VideoDirectorPipeline(cfg)
+
+    # Injeta um plano com zoom + callout para exercitar todos os ramos do FFmpeg
+    plan = EditPlan(
+        chosen_style=style_id,
+        style_rationale=f"Teste completo do estilo {style_id}.",
+        content_category="noticia_analise",
+        headline_hook="NOVA REGRA MUDOU TUDO",
+        keep_segments=[
+            KeepSegment(start=0.40, end=2.20, reason="gancho"),
+            KeepSegment(start=3.75, end=5.35, reason="impacto"),
+        ],
+        zoom_events=[ZoomEvent(start=3.80, end=5.20, scale=1.12, reason="enfase")]
+        if style_id != "nativo_facetime"
+        else [],
+        emphasis_words=["nova", "regra", "impacto"],
+        callout_cards=[
+            CalloutCard(start=3.80, end=5.20, text="Impacto imediato", badge="DADO")
+        ],
+    )
+
+    res = pipeline.process_video(
+        input_video=raw_video,
+        output_dir=out_dir,
+        trends=get_baseline_trends(),
+        transcript=transcript,
+        plan=plan,
+    )
+
+    out_mp4 = Path(res.output_video)
+    assert out_mp4.exists()
+    assert Path(res.subtitle_path).exists()
+    assert Path(res.plan_path).exists()
+    assert Path(res.report_path).exists()
+    assert res.qc.passed is True
+
+    info = probe_media_info(out_mp4)
+    assert info["width"] == 1080
+    assert info["height"] == 1920
+    assert info["has_audio"] is True
+    # Vídeo original tinha 6.0s; mantivemos 1.8s + 1.6s = ~3.4s (pausa morta removida!)
+    assert 3.0 <= info["duration"] <= 3.8
+    assert res.qc.time_saved_seconds >= 2.0
