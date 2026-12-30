@@ -118,3 +118,74 @@ def test_end_to_end_render_each_style(tmp_path, style_id):
     # Vídeo original tinha 6.0s; mantivemos 1.8s + 1.6s = ~3.4s (pausa morta removida!)
     assert 3.0 <= info["duration"] <= 3.8
     assert res.qc.time_saved_seconds >= 2.0
+
+
+def test_end_to_end_many_cuts_and_rotated_phone_video(tmp_path):
+    """Simula vídeo vertical de celular (rotacionado 90°) com 6 cortes seguidos."""
+    raw_video = tmp_path / "android_rotated.mp4"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1280x720:rate=30:duration=12",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=12",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-metadata:s:v:0",
+        "rotate=90",
+        str(raw_video),
+    ]
+    subprocess.run(cmd, capture_output=True, text=True, check=True)
+
+    segs = [
+        KeepSegment(start=0.2, end=1.4),
+        KeepSegment(start=2.0, end=3.2),
+        KeepSegment(start=4.0, end=5.1),
+        KeepSegment(start=6.0, end=7.3),
+        KeepSegment(start=8.2, end=9.4),
+        KeepSegment(start=10.1, end=11.5),
+    ]
+    words = [
+        WordTimestamp(word=f"Palavra{i}", start=s.start + 0.1, end=s.end - 0.1)
+        for i, s in enumerate(segs, start=1)
+    ]
+    transcript = Transcript(
+        full_text=" ".join(w.word for w in words),
+        duration=12.0,
+        words=words,
+        backend="synthetic_test",
+    )
+    plan = EditPlan(
+        chosen_style="nativo_facetime",
+        style_rationale="Teste multi-cortes em vídeo vertical de celular.",
+        content_category="opiniao",
+        keep_segments=segs,
+        emphasis_words=["palavra1"],
+    )
+    cfg = DirectorConfig(
+        gemini_api_key=None,
+        enable_live_trends=False,
+        prefer_nvenc=False,
+        face_sample_fps=1.0,
+    )
+    res = VideoDirectorPipeline(cfg).process_video(
+        input_video=raw_video,
+        output_dir=tmp_path / "out_phone",
+        trends=get_baseline_trends(),
+        transcript=transcript,
+        plan=plan,
+    )
+    assert res.qc.passed is True
+    assert res.qc.width == 1080
+    assert res.qc.height == 1920
+    assert 6.5 <= res.qc.final_duration <= 8.5
+

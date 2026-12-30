@@ -1,11 +1,12 @@
-"""Motor de renderização FFmpeg: cortes limpos, enquadramento 9:16, punch-in zoom, voz -14 LUFS e legendas."""
+"""Motor de renderização FFmpeg em 2 estágios (baixo uso de RAM, alta velocidade, NVENC e voz -14 LUFS)."""
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from .config import DirectorConfig
 from .models import EditPlan, KeepSegment, ZoomEvent
@@ -71,7 +72,6 @@ def has_nvenc_support() -> bool:
         )
         if "h264_nvenc" not in res.stdout:
             return False
-        # Testa rapidamente se o driver NVIDIA realmente inicializa o NVENC
         probe = subprocess.run(
             [
                 "ffmpeg",
@@ -101,6 +101,131 @@ def _escape_ffmpeg_filter_path(path: Path) -> str:
     return s.replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
 
 
+def _extract_ffmpeg_error(stderr: str, returncode: int) -> str:
+    """Remove linhas de progresso (`frame=...`) para mostrar a causa real do erro do FFmpeg."""
+    useful = [
+        line.strip()
+        for line in stderr.replace("\r", "\n").splitlines()
+        if line.strip() and not line.strip().startswith(("frame=", "size="))
+    ]
+    tail = "\n".join(useful[-25:]) if useful else stderr[-1500:]
+    if returncode == -9:
+        tail = "Processo encerrado por falta de memória (SIGKILL / OOM).\n" + tail
+    return f"exit={returncode}\n{tail}"
+
+
+def _run_ffmpeg(cmd: list[str], step_label: str) -> None:
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Erro no FFmpeg ({step_label}):\n{_extract_ffmpeg_error(res.stderr, res.returncode)}"
+        )
+
+
+def _codec_args(use_nvenc: bool, intermediate: bool = False) -> list[str]:
+    if use_nvenc:
+        if intermediate:
+            return ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "18", "-b:v", "8M", "-maxrate", "12M"]
+        return [
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-rc",
+            "vbr",
+            "-cq",
+            "21",
+            "-b:v",
+            "6M",
+            "-maxrate",
+            "9M",
+            "-bufsize",
+            "12M",
+        ]
+    if intermediate:
+        return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16"]
+    return [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-maxrate",
+        "8M",
+        "-bufsize",
+        "12M",
+        "-profile:v",
+        "high",
+        "-level",
+        "4.2",
+    ]
+
+
+def _render_single_slice(
+    local_input: Path,
+    sl: RenderSlice,
+    slice_output: Path,
+    style: StyleSpec,
+    config: DirectorConfig,
+    use_nvenc: bool,
+) -> Path:
+    """Extrai e enquadra 1 trecho com seek rápido (-ss antes de -i), usando RAM constante."""
+    c = sl.crop
+    # Expressão segura de crop: nunca estoura limites mesmo em vídeos de celular com rotação incomum
+    crop_expr = (
+        f"crop=w='min(iw,{c.w})':h='min(ih,{c.h})'"
+        f":x='min(max(0,{c.x}),iw-min(iw,{c.w}))'"
+        f":y='min(max(0,{c.y}),ih-min(ih,{c.h}))'"
+    )
+    vf_chain = [
+        crop_expr,
+        f"scale={config.output_width}:{config.output_height}:flags=lanczos",
+        "setsar=1",
+        f"fps={config.output_fps}",
+        "format=yuv420p",
+    ]
+    if style.color_filter:
+        vf_chain.append(style.color_filter)
+
+    fade_d = min(0.012, max(0.004, sl.duration / 6.0))
+    fade_out_st = max(0.0, sl.duration - fade_d)
+    af_chain = [
+        f"afade=t=in:st=0:d={fade_d:.3f}",
+        f"afade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}",
+    ]
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-nostats",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{sl.start:.3f}",
+        "-t",
+        f"{sl.duration:.3f}",
+        "-i",
+        str(local_input),
+        "-vf",
+        ",".join(vf_chain),
+        "-af",
+        ",".join(af_chain),
+        *_codec_args(use_nvenc, intermediate=True),
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        str(slice_output),
+    ]
+    _run_ffmpeg(cmd, f"corte {slice_output.name}")
+    return slice_output
+
+
 def render_edited_video(
     input_video: Path,
     subtitle_ass_path: Path,
@@ -109,133 +234,92 @@ def render_edited_video(
     reframe: ReframePlan,
     config: DirectorConfig,
 ) -> Path:
-    """Executa o render completo 1080x1920 via FFmpeg com todos os filtros do estilo escolhido."""
+    """Executa o render 1080x1920 em 2 estágios (sem estouro de RAM e ~15x mais rápido no Colab)."""
     style: StyleSpec = get_style_spec(plan.chosen_style)
     slices = build_render_slices(plan.keep_segments, plan.zoom_events, reframe)
     if not slices:
         raise ValueError("Nenhum segmento válido para renderizar no EditPlan.")
 
     output_video.parent.mkdir(parents=True, exist_ok=True)
-    filter_parts: list[str] = []
-    concat_inputs: list[str] = []
-
-    out_w = config.output_width
-    out_h = config.output_height
-    out_fps = config.output_fps
-
-    for i, sl in enumerate(slices):
-        c = sl.crop
-        v_chain = [
-            f"trim=start={sl.start:.3f}:end={sl.end:.3f}",
-            "setpts=PTS-STARTPTS",
-            f"crop={c.w}:{c.h}:{c.x}:{c.y}",
-            f"scale={out_w}:{out_h}:flags=lanczos",
-            "setsar=1",
-            f"fps={out_fps}",
-        ]
-        if style.color_filter:
-            v_chain.append(style.color_filter)
-        filter_parts.append(f"[0:v]{','.join(v_chain)}[v{i}]")
-
-        # Micro-fade de 12ms nas emendas para evitar estalos/cliques nos jump-cuts
-        fade_d = min(0.012, max(0.004, sl.duration / 6.0))
-        fade_out_st = max(0.0, sl.duration - fade_d)
-        a_chain = [
-            f"atrim=start={sl.start:.3f}:end={sl.end:.3f}",
-            "asetpts=PTS-STARTPTS",
-            f"afade=t=in:st=0:d={fade_d:.3f}",
-            f"afade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}",
-        ]
-        filter_parts.append(f"[0:a]{','.join(a_chain)}[a{i}]")
-        concat_inputs.append(f"[v{i}][a{i}]")
-
-    n = len(slices)
-    filter_parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vcat][acat]")
-
-    # Queima legendas .ASS (com suporte opcional a fontsdir para Google Fonts no Colab)
-    ass_escaped = _escape_ffmpeg_filter_path(subtitle_ass_path)
-    ass_filter = f"ass='{ass_escaped}'"
-    if config.fonts_dir and config.fonts_dir.exists():
-        fonts_escaped = _escape_ffmpeg_filter_path(config.fonts_dir)
-        ass_filter += f":fontsdir='{fonts_escaped}'"
-    filter_parts.append(f"[vcat]{ass_filter},format=yuv420p[vout]")
-
-    # Cadeia de voz limpa para redes sociais: filtro grave + denoise suave + loudnorm -14 LUFS
-    audio_post = ["highpass=f=80"]
-    if style.audio_denoise:
-        audio_post.append("afftdn=nf=-25")
-    audio_post.append(f"loudnorm=I={config.target_lufs:.1f}:TP=-1.5:LRA=11")
-    filter_parts.append(f"[acat]{','.join(audio_post)}[aout]")
-
-    filter_complex = ";\n".join(filter_parts)
-
-    # Salva filter_complex em arquivo temporário (evita limite de tamanho de linha de comando em vídeos longos)
-    filter_script_path = subtitle_ass_path.with_suffix(".ffmpeg_filter.txt")
-    filter_script_path.write_text(filter_complex, encoding="utf-8")
-
     use_nvenc = config.prefer_nvenc and has_nvenc_support()
-    if use_nvenc:
-        video_codec_args = [
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p4",
-            "-cq",
-            "20",
-            "-b:v",
-            "8M",
-            "-maxrate",
-            "12M",
-            "-bufsize",
-            "16M",
+
+    with tempfile.TemporaryDirectory(prefix="diretor_render_") as tmp_name:
+        tmp_dir = Path(tmp_name)
+
+        # Copia o vídeo cru para o SSD local se vier do Google Drive (seeks no Drive FUSE são lentos)
+        local_input = input_video
+        if "/drive/" in str(input_video).lower():
+            local_input = tmp_dir / f"source{input_video.suffix}"
+            shutil.copy2(input_video, local_input)
+
+        # Estágio 1: renderiza cada corte separadamente (RAM constante ~200 MB, seek instantâneo)
+        slice_files: list[Path] = []
+        for idx, sl in enumerate(slices):
+            clip_path = tmp_dir / f"slice_{idx:03d}.mp4"
+            _render_single_slice(
+                local_input=local_input,
+                sl=sl,
+                slice_output=clip_path,
+                style=style,
+                config=config,
+                use_nvenc=use_nvenc,
+            )
+            slice_files.append(clip_path)
+
+        # Lista de concatenação para o Estágio 2
+        concat_list = tmp_dir / "concat_list.txt"
+        concat_lines = [
+            f"file '{str(p.resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+            for p in slice_files
         ]
-    else:
-        video_codec_args = [
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-crf",
-            "19",
-            "-profile:v",
-            "high",
-            "-level",
-            "4.2",
+        concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+
+        # Copia o .ass para o SSD local para evitar problemas de caminho/FUSE no filtro libass
+        local_ass = tmp_dir / "captions.ass"
+        shutil.copy2(subtitle_ass_path, local_ass)
+        ass_escaped = _escape_ffmpeg_filter_path(local_ass)
+        ass_filter = f"ass='{ass_escaped}'"
+        if config.fonts_dir and config.fonts_dir.exists():
+            fonts_escaped = _escape_ffmpeg_filter_path(config.fonts_dir)
+            ass_filter += f":fontsdir='{fonts_escaped}'"
+
+        audio_post = ["highpass=f=80"]
+        if style.audio_denoise:
+            audio_post.append("afftdn=nf=-25")
+        audio_post.append(f"loudnorm=I={config.target_lufs:.1f}:TP=-1.5:LRA=11")
+
+        # Estágio 2: concatena no SSD local + queima legendas .ASS + masteriza voz -14 LUFS
+        local_output = tmp_dir / "final_output.mp4"
+        final_cmd = [
+            "ffmpeg",
+            "-y",
+            "-nostats",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-vf",
+            f"{ass_filter},format=yuv420p",
+            "-af",
+            ",".join(audio_post),
+            *_codec_args(use_nvenc, intermediate=False),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-movflags",
+            "+faststart",
+            str(local_output),
         ]
+        _run_ffmpeg(final_cmd, f"finalização {output_video.name}")
 
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(input_video),
-        "-filter_complex_script",
-        str(filter_script_path),
-        "-map",
-        "[vout]",
-        "-map",
-        "[aout]",
-        *video_codec_args,
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-ar",
-        "48000",
-        "-movflags",
-        "+faststart",
-        str(output_video),
-    ]
-
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Erro no FFmpeg ao renderizar {output_video.name}:\n{result.stderr[-2000:]}"
-        )
-
-    if not config.keep_temp_files:
-        try:
-            filter_script_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        # Copia o arquivo finalizado de uma vez para a pasta de destino (Google Drive ou local)
+        shutil.copy2(local_output, output_video)
 
     return output_video

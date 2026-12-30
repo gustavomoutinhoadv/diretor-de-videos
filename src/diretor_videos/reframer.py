@@ -234,6 +234,9 @@ def analyze_reframe(
             base_crop=base_crop,
         )
 
+    # Usa dimensões reais do frame já auto-rotacionado (vital para vídeos verticais de Android/iPhone)
+    src_h, src_w = frames_bgr[0].shape[:2]
+
     frames_rgb = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in frames_bgr]
     mp_points = _detect_faces_mediapipe(frames_rgb)
 
