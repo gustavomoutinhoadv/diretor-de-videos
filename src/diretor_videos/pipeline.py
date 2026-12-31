@@ -121,8 +121,17 @@ class VideoDirectorPipeline:
                 f"rosto em {reframe.face_detected_ratio * 100:.0f}% dos frames)."
             )
 
-            # 5. Mapeamento da linha do tempo + geração das legendas .ASS
-            log("[5/6] Gerando legendas animadas e cartões dentro das safe zones...")
+            # 5. Mapeamento da linha do tempo (travado nos mesmos frames do FFmpeg) + legendas .ASS
+            log("[5/6] Gerando legendas sincronizadas e cartões dentro das safe zones...")
+            from .director import snap_keep_segments_to_fps
+
+            snapped_segs = snap_keep_segments_to_fps(
+                plan.keep_segments,
+                fps=self.config.output_fps,
+                max_duration=transcript.duration,
+            )
+            if snapped_segs:
+                plan = plan.model_copy(update={"keep_segments": snapped_segs})
             mapper = TimelineMapper(plan.keep_segments)
             stem = input_path.stem
             style_tag = plan.chosen_style
@@ -141,9 +150,9 @@ class VideoDirectorPipeline:
             )
             plan_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
 
-            # 6. Renderização final + Trilha com auto-ducking + SFX + Auto-Auditoria (QC)
-            log("[6/6] Renderizando vídeo final 1080x1920 + trilha (auto-ducking) + -14 LUFS e QC...")
-            render_edited_video(
+            # 6. Renderização CFR+PCM + Correção de Olhar + Trilha (auto-ducking) + SFX + QC
+            log("[6/6] Renderizando (CFR+PCM sincronizado, olhar na câmera, trilha -14 LUFS) e QC...")
+            _, eye_stats = render_edited_video(
                 input_video=input_path,
                 subtitle_ass_path=subtitle_path,
                 output_video=output_video,
@@ -152,6 +161,7 @@ class VideoDirectorPipeline:
                 config=self.config,
                 music_track=chosen_music,
             )
+            log(f"      Olhar na câmera: {eye_stats.note}")
             qc = run_quality_audit(
                 output_video=output_video,
                 subtitle_ass_path=subtitle_path,
@@ -167,6 +177,7 @@ class VideoDirectorPipeline:
                 reframe=reframe,
                 qc=qc,
                 music_track_name=chosen_music.name if chosen_music else None,
+                eye_contact_note=eye_stats.note,
             )
             log(
                 f"      Concluído! {output_video.name} "
@@ -182,6 +193,7 @@ class VideoDirectorPipeline:
                 chosen_style=plan.chosen_style,
                 style_rationale=plan.style_rationale,
                 music_track_used=chosen_music.name if chosen_music else None,
+                eye_contact_note=eye_stats.note,
                 qc=qc,
             )
         finally:

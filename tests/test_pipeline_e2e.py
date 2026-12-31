@@ -237,8 +237,58 @@ def test_end_to_end_clean_editorial_with_royalty_free_music_and_sfx(tmp_path):
     assert res.chosen_style == "clean_editorial"
     assert res.music_track_used == "01_clean_editorial_pad.mp3"
     assert res.qc.passed is True
+    sync_check = next(c for c in res.qc.checks if c.check == "Sincronia_Audio_Video")
+    assert sync_check.passed is True
     assert Path(res.output_video).exists()
     report_text = Path(res.report_path).read_text(encoding="utf-8")
     assert "01_clean_editorial_pad.mp3" in report_text
+    assert "Olhar na câmera" in report_text
+
+
+def test_end_to_end_ten_cuts_zero_av_drift(tmp_path):
+    """Garante sincronia áudio/vídeo (< 80ms) mesmo com 10 cortes seguidos."""
+    raw_video = _create_synthetic_talking_head_video(tmp_path / "ten_cuts.mp4", duration=15.0)
+    segs = [KeepSegment(start=i * 1.4 + 0.13, end=i * 1.4 + 1.07) for i in range(10)]
+    words = [
+        WordTimestamp(word=f"Fala{i}", start=s.start + 0.05, end=s.end - 0.05)
+        for i, s in enumerate(segs, start=1)
+    ]
+    transcript = Transcript(
+        full_text=" ".join(w.word for w in words),
+        duration=15.0,
+        words=words,
+        backend="synthetic_test",
+    )
+    plan = EditPlan(
+        chosen_style="clean_editorial",
+        style_rationale="Teste de estresse de sincronia labial em 10 cortes.",
+        content_category="teste",
+        keep_segments=segs,
+        zoom_events=[
+            ZoomEvent(start=segs[2].start, end=segs[2].end, scale=1.10),
+            ZoomEvent(start=segs[6].start, end=segs[6].end, scale=1.12),
+        ],
+    )
+    cfg = DirectorConfig(
+        gemini_api_key=None,
+        enable_live_trends=False,
+        enable_music=False,
+        enable_sfx=True,
+        eye_contact_mode="off",
+        prefer_nvenc=False,
+        face_sample_fps=1.0,
+    )
+    res = VideoDirectorPipeline(cfg).process_video(
+        input_video=raw_video,
+        output_dir=tmp_path / "out_10cuts",
+        trends=get_baseline_trends(),
+        transcript=transcript,
+        plan=plan,
+    )
+    assert res.qc.passed is True
+    info = probe_media_info(Path(res.output_video))
+    av_diff = abs(info["video_duration"] - info["audio_duration"])
+    assert av_diff <= 0.08, f"Deriva A/V excessiva após 10 cortes: {av_diff:.4f}s"
+
 
 

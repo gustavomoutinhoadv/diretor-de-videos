@@ -19,8 +19,10 @@ Robô modular em Python focado **exclusivamente na edição automática** de ví
 4. **Trilha Sonora Sem Direitos Autorais (`04_Trilhas`) + Auto-Ducking + SFX Sutis:**
    * Na primeira execução, o robô cria automaticamente 4 trilhas instrumentais **100% livres de direitos autorais (CC0)** em `04_Trilhas` — e você pode adicionar suas próprias músicas royalty-free lá.
    * Mixagem profissional com **sidechain auto-ducking** (a música abaixa suavemente quando você fala) e micro-efeitos sonoros (*whoosh* / *pop*) nas transições.
-5. **Enquadramento inteligente 9:16 + Renderização FFmpeg em 2 estágios + `-14 LUFS`:** usa GPU NVIDIA (`h264_nvenc`) automaticamente no Colab, normaliza a voz e garante legendas dentro das *safe zones* do Instagram/TikTok.
-6. **Auto-Auditoria (QC) + Relatório do Diretor:** verifica resolução 1080×1920, volume LUFS, duração e *safe zones*, e salva um relatório Markdown explicando cada decisão.
+5. **Sincronia Labial Exata (CFR + PCM) + Correção de Olhar (`eye_contact`):**
+   * Converte vídeos VFR de celular para taxa de quadros constante (CFR 30 fps) e usa áudio PCM sem atraso AAC nos cortes intermediários — eliminando dessincronia entre voz e boca mesmo após dezenas de cortes/zooms.
+   * **Olhar fixo na câmera (`CORRECAO_OLHAR = "local_iris"`):** usa MediaPipe FaceLandmarker (478 pontos + íris) para centralizar suavemente as pupilas em direção à lente, suavizar o movimento lateral de leitura de teleprompter e preservar piscadas naturalmente.
+6. **Auto-Auditoria (QC) + Relatório do Diretor:** verifica resolução 1080×1920, sincronia áudio/vídeo (`< 120ms`), volume LUFS, duração e *safe zones*, e salva um relatório Markdown explicando cada decisão.
 
 ---
 

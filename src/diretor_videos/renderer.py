@@ -1,4 +1,4 @@
-"""Motor de renderização FFmpeg em 2 estágios (RAM constante, NVENC, trilha com auto-ducking, SFX sutis e -14 LUFS)."""
+"""Motor de renderização FFmpeg com sincronia labial exata (CFR + PCM), correção de olhar, auto-ducking e SFX."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Optional
 
 from .config import DirectorConfig
 from .director import TimelineMapper
+from .eye_contact import EyeContactStats, apply_eye_contact
 from .models import EditPlan, KeepSegment, ZoomEvent
 from .music import generate_sfx_assets
 from .reframer import CropBox, ReframePlan
@@ -19,7 +20,7 @@ from .styles import StyleSpec, get_style_spec
 
 @dataclass(frozen=True)
 class RenderSlice:
-    """Sub-trecho do vídeo cru com seu próprio recorte 9:16 (normal 1.0x ou punch-in zoom)."""
+    """Sub-trecho alinhado a múltiplos exatos de frame com seu próprio recorte 9:16."""
 
     start: float
     end: float
@@ -35,23 +36,30 @@ def build_render_slices(
     keep_segments: list[KeepSegment],
     zoom_events: list[ZoomEvent],
     reframe: ReframePlan,
+    fps: int = 30,
 ) -> list[RenderSlice]:
-    """Divide segmentos mantidos onde entram/saem punch-in zooms, ancorando o crop no rosto."""
+    """Divide segmentos mantidos onde entram/saem punch-in zooms, travando tudo em frames exatos."""
     slices: list[RenderSlice] = []
     sorted_zooms = sorted(zoom_events, key=lambda z: z.start)
 
     for seg in sorted(keep_segments, key=lambda s: s.start):
-        boundaries = {round(seg.start, 3), round(seg.end, 3)}
+        boundaries = {int(round(seg.start * fps)), int(round(seg.end * fps))}
         for z in sorted_zooms:
-            if seg.start < z.start < seg.end:
-                boundaries.add(round(z.start, 3))
-            if seg.start < z.end < seg.end:
-                boundaries.add(round(z.end, 3))
+            z_sf = int(round(z.start * fps))
+            z_ef = int(round(z.end * fps))
+            seg_sf = int(round(seg.start * fps))
+            seg_ef = int(round(seg.end * fps))
+            if seg_sf < z_sf < seg_ef:
+                boundaries.add(z_sf)
+            if seg_sf < z_ef < seg_ef:
+                boundaries.add(z_ef)
 
-        pts = sorted(boundaries)
-        for a, b in zip(pts, pts[1:]):
-            if b - a < 0.04:
+        frame_pts = sorted(boundaries)
+        for fa, fb in zip(frame_pts, frame_pts[1:]):
+            if fb - fa < 2:
                 continue
+            a = fa / float(fps)
+            b = fb / float(fps)
             mid = (a + b) / 2.0
             zoom_scale = 1.0
             for z in sorted_zooms:
@@ -94,7 +102,6 @@ def collect_sfx_cues(
             if cs < mapper.total_duration - 0.5:
                 cues.append(("pop", cs))
 
-    # Espaça SFX em pelo menos 1.4s para nunca poluir o áudio
     cues.sort(key=lambda item: item[1])
     filtered: list[tuple[str, float]] = []
     for kind, t in cues:
@@ -170,7 +177,22 @@ def _run_ffmpeg(cmd: list[str], step_label: str) -> None:
 def _codec_args(use_nvenc: bool, intermediate: bool = False) -> list[str]:
     if use_nvenc:
         if intermediate:
-            return ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "18", "-b:v", "8M", "-maxrate", "12M"]
+            return [
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p1",
+                "-rc",
+                "vbr",
+                "-cq",
+                "17",
+                "-b:v",
+                "10M",
+                "-maxrate",
+                "14M",
+                "-g",
+                "30",
+            ]
         return [
             "-c:v",
             "h264_nvenc",
@@ -188,7 +210,7 @@ def _codec_args(use_nvenc: bool, intermediate: bool = False) -> list[str]:
             "12M",
         ]
     if intermediate:
-        return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16"]
+        return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "15", "-g", "30"]
     return [
         "-c:v",
         "libx264",
@@ -207,15 +229,49 @@ def _codec_args(use_nvenc: bool, intermediate: bool = False) -> list[str]:
     ]
 
 
-def _render_single_slice(
+def _normalize_to_cfr_pcm(
     local_input: Path,
+    cfr_output: Path,
+    fps: int,
+    use_nvenc: bool,
+) -> Path:
+    """Estágio 0: converte vídeo VFR de celular para CFR exato + áudio PCM sem atraso AAC."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-nostats",
+        "-loglevel",
+        "error",
+        "-i",
+        str(local_input),
+        "-vf",
+        f"fps={fps},format=yuv420p",
+        "-fps_mode",
+        "cfr",
+        "-af",
+        "aresample=async=1:first_pts=0",
+        *_codec_args(use_nvenc, intermediate=True),
+        "-c:a",
+        "pcm_s16le",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        str(cfr_output),
+    ]
+    _run_ffmpeg(cmd, "normalização CFR+PCM")
+    return cfr_output
+
+
+def _render_single_slice(
+    cfr_source: Path,
     sl: RenderSlice,
     slice_output: Path,
     style: StyleSpec,
     config: DirectorConfig,
     use_nvenc: bool,
 ) -> Path:
-    """Extrai e enquadra 1 trecho com seek rápido (-ss antes de -i), usando RAM constante."""
+    """Extrai 1 trecho com seek preciso em 2 passos e áudio PCM travado exatamente na duração do vídeo."""
     c = sl.crop
     crop_expr = (
         f"crop=w='min(iw,{c.w})':h='min(ih,{c.h})'"
@@ -232,11 +288,17 @@ def _render_single_slice(
     if style.color_filter:
         vf_chain.append(style.color_filter)
 
-    fade_d = min(0.012, max(0.004, sl.duration / 6.0))
-    fade_out_st = max(0.0, sl.duration - fade_d)
+    exact_dur = sl.duration
+    fade_d = min(0.010, max(0.003, exact_dur / 8.0))
+    fade_out_st = max(0.0, exact_dur - fade_d)
+    # Com -ss antes de -i na fonte CFR+PCM, o stream entra em 0.0s exato: travamos vídeo e áudio idênticos
     af_chain = [
-        f"afade=t=in:st=0:d={fade_d:.3f}",
-        f"afade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}",
+        "asetpts=PTS-STARTPTS",
+        f"apad=whole_dur={exact_dur:.6f}",
+        f"atrim=0:{exact_dur:.6f}",
+        "asetpts=PTS-STARTPTS",
+        f"afade=t=in:st=0:d={fade_d:.4f}",
+        f"afade=t=out:st={fade_out_st:.6f}:d={fade_d:.4f}",
     ]
 
     cmd = [
@@ -246,20 +308,20 @@ def _render_single_slice(
         "-loglevel",
         "error",
         "-ss",
-        f"{sl.start:.3f}",
-        "-t",
-        f"{sl.duration:.3f}",
+        f"{sl.start:.6f}",
         "-i",
-        str(local_input),
+        str(cfr_source),
+        "-t",
+        f"{exact_dur:.6f}",
         "-vf",
         ",".join(vf_chain),
+        "-fps_mode",
+        "cfr",
         "-af",
         ",".join(af_chain),
         *_codec_args(use_nvenc, intermediate=True),
         "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
+        "pcm_s16le",
         "-ar",
         "48000",
         "-ac",
@@ -278,33 +340,46 @@ def render_edited_video(
     reframe: ReframePlan,
     config: DirectorConfig,
     music_track: Optional[Path] = None,
-) -> Path:
-    """Executa o render 1080x1920 em 2 estágios com trilha sonora (auto-ducking), SFX sutis e -14 LUFS."""
+) -> tuple[Path, EyeContactStats]:
+    """Renderiza em CFR+PCM (0ms deriva labial), aplica correção de olhar, trilha auto-ducking e SFX."""
     style: StyleSpec = get_style_spec(plan.chosen_style)
-    slices = build_render_slices(plan.keep_segments, plan.zoom_events, reframe)
+    slices = build_render_slices(
+        plan.keep_segments,
+        plan.zoom_events,
+        reframe,
+        fps=config.output_fps,
+    )
     if not slices:
         raise ValueError("Nenhum segmento válido para renderizar no EditPlan.")
 
     output_video.parent.mkdir(parents=True, exist_ok=True)
     use_nvenc = config.prefer_nvenc and has_nvenc_support()
     mapper = TimelineMapper(plan.keep_segments)
-    total_dur = max(0.5, mapper.total_duration)
+    total_dur = max(0.5, sum(sl.duration for sl in slices))
 
     with tempfile.TemporaryDirectory(prefix="diretor_render_") as tmp_name:
         tmp_dir = Path(tmp_name)
 
-        # Copia o vídeo cru para o SSD local se vier do Google Drive (evita seeks lentos no FUSE)
+        # Copia o vídeo cru para o SSD local se vier do Google Drive
         local_input = input_video
         if "/drive/" in str(input_video).lower():
             local_input = tmp_dir / f"source{input_video.suffix}"
             shutil.copy2(input_video, local_input)
 
-        # Estágio 1: renderiza cada corte separadamente (RAM constante ~200 MB)
+        # Estágio 0: normaliza VFR de celular -> CFR exato + áudio PCM (elimina dessincronia labial!)
+        cfr_source = _normalize_to_cfr_pcm(
+            local_input=local_input,
+            cfr_output=tmp_dir / "cfr_source.mkv",
+            fps=config.output_fps,
+            use_nvenc=use_nvenc,
+        )
+
+        # Estágio 1: corta cada trecho alinhado a frames exatos em .mkv com áudio PCM (zero atraso AAC)
         slice_files: list[Path] = []
         for idx, sl in enumerate(slices):
-            clip_path = tmp_dir / f"slice_{idx:03d}.mp4"
+            clip_path = tmp_dir / f"slice_{idx:03d}.mkv"
             _render_single_slice(
-                local_input=local_input,
+                cfr_source=cfr_source,
                 sl=sl,
                 slice_output=clip_path,
                 style=style,
@@ -320,6 +395,53 @@ def render_edited_video(
         ]
         concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
+        # Junta os trechos PCM em um único arquivo intermediário (stream copy instantâneo, 0 deriva)
+        joined_mkv = tmp_dir / "joined_pcm.mkv"
+        _run_ffmpeg(
+            [
+                "ffmpeg",
+                "-y",
+                "-nostats",
+                "-loglevel",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c",
+                "copy",
+                str(joined_mkv),
+            ],
+            "concatenação PCM",
+        )
+
+        # Estágio 1.5: correção opcional de olhar para a câmera (antes das legendas, preservando áudio PCM)
+        stage2_input = joined_mkv
+        cache_dir = config.trends_cache_path.parent if config.trends_cache_path else None
+        eye_stats = EyeContactStats(
+            applied=False,
+            backend="off",
+            frames_processed=0,
+            frames_corrected=0,
+            avg_shift_px=0.0,
+            note="Correção de olhar desativada.",
+        )
+        if config.eye_contact_mode != "off" and config.eye_contact_strength > 0.01:
+            gaze_mkv = tmp_dir / "gaze_corrected.mkv"
+            eye_stats = apply_eye_contact(
+                input_video=joined_mkv,
+                output_video=gaze_mkv,
+                mode=config.eye_contact_mode,
+                strength=config.eye_contact_strength,
+                nvidia_api_key=config.nvidia_api_key,
+                cache_dir=cache_dir,
+                use_nvenc=use_nvenc,
+            )
+            if eye_stats.applied and gaze_mkv.exists():
+                stage2_input = gaze_mkv
+
         # Copia .ass para o SSD local
         local_ass = tmp_dir / "captions.ass"
         shutil.copy2(subtitle_ass_path, local_ass)
@@ -329,7 +451,7 @@ def render_edited_video(
             fonts_escaped = _escape_ffmpeg_filter_path(config.fonts_dir)
             ass_filter += f":fontsdir='{fonts_escaped}'"
 
-        # Prepara entradas e grafo de áudio do Estágio 2 (Voz + Trilha com auto-ducking + SFX sutis)
+        # Estágio 2: queima legendas + mixa trilha (sidechain auto-ducking) + SFX + 1 único encode AAC
         extra_inputs: list[str] = []
         filter_parts: list[str] = [f"[0:v]{ass_filter},format=yuv420p[vout]"]
 
@@ -349,25 +471,23 @@ def render_edited_video(
         mix_labels: list[str] = []
 
         if has_music:
-            # Copia trilha do Drive para SSD local
             local_music = tmp_dir / f"music{music_track.suffix}"
             shutil.copy2(music_track, local_music)
             music_idx = input_idx
             input_idx += 1
             extra_inputs.extend(["-stream_loop", "-1", "-i", str(local_music)])
 
-            # Divide a voz limpa em 2 ramos: um vai para o mix final, outro controla o sidechain auto-ducking
             filter_parts.append(f"[0:a]{','.join(voice_chain)},asplit=2[voice_mix][voice_sc]")
 
             music_db = min(-16.0, max(-34.0, float(config.music_volume_db)))
-            fade_out_st = max(0.0, total_dur - min(1.2, total_dur * 0.25))
             fade_out_d = min(1.2, total_dur * 0.25)
+            fade_out_st = max(0.0, total_dur - fade_out_d)
             filter_parts.append(
-                f"[{music_idx}:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"[{music_idx}:a]atrim=0:{total_dur:.6f},asetpts=PTS-STARTPTS,"
                 f"aformat=sample_rates=48000:channel_layouts=stereo,"
                 f"volume={music_db:.1f}dB,"
                 f"afade=t=in:st=0:d=0.5,"
-                f"afade=t=out:st={fade_out_st:.3f}:d={fade_out_d:.3f}[music_pre]"
+                f"afade=t=out:st={fade_out_st:.6f}:d={fade_out_d:.4f}[music_pre]"
             )
             filter_parts.append(
                 "[music_pre][voice_sc]sidechaincompress="
@@ -390,8 +510,8 @@ def render_edited_video(
                 lbl = f"[sfx_{cue_i}]"
                 filter_parts.append(
                     f"[{sfx_in}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
-                    f"volume={sfx_vol},adelay={delay_ms}|{delay_ms},apad=whole_dur={total_dur:.3f},"
-                    f"atrim=0:{total_dur:.3f}{lbl}"
+                    f"volume={sfx_vol},adelay={delay_ms}|{delay_ms},apad=whole_dur={total_dur:.6f},"
+                    f"atrim=0:{total_dur:.6f}{lbl}"
                 )
                 mix_labels.append(lbl)
 
@@ -415,12 +535,8 @@ def render_edited_video(
             "-nostats",
             "-loglevel",
             "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
             "-i",
-            str(concat_list),
+            str(stage2_input),
             *extra_inputs,
             "-filter_complex_script",
             str(filter_script),
@@ -443,4 +559,4 @@ def render_edited_video(
 
         shutil.copy2(local_output, output_video)
 
-    return output_video
+    return output_video, eye_stats

@@ -89,7 +89,19 @@ def run_quality_audit(
         audio_ok = False
     checks.append(QCItem(check="Audio_e_Loudness", passed=audio_ok, detail=lufs_detail))
 
-    # 4. Safe zones das legendas (Instagram Reels + TikTok)
+    # 4. Sincronia Áudio/Vídeo (diferença entre duração do vídeo e da faixa de áudio)
+    v_dur = float(info.get("video_duration", final_duration))
+    a_dur = float(info.get("audio_duration", final_duration))
+    av_diff = abs(v_dur - a_dur)
+    checks.append(
+        QCItem(
+            check="Sincronia_Audio_Video",
+            passed=(av_diff <= 0.12),
+            detail=f"vídeo={v_dur:.3f}s vs áudio={a_dur:.3f}s (diferença {av_diff * 1000:.0f}ms)",
+        )
+    )
+
+    # 5. Safe zones das legendas (Instagram Reels + TikTok)
     safe_ok, safe_detail = inspect_ass_safe_zones(subtitle_ass_path)
     checks.append(QCItem(check="Safe_Zones_IG_TikTok", passed=safe_ok, detail=safe_detail))
 
@@ -117,6 +129,7 @@ def write_director_report(
     reframe: ReframePlan,
     qc: QCReport,
     music_track_name: Optional[str] = None,
+    eye_contact_note: Optional[str] = None,
 ) -> Path:
     """Escreve relatório legível explicando todas as decisões do Diretor de Vídeos."""
     style = get_style_spec(plan.chosen_style)
@@ -139,6 +152,7 @@ def write_director_report(
 - **Vídeo final:** `{output_video.name}` ({qc.width}x{qc.height} @ {qc.fps:.0f}fps)
 - **Duração:** `{qc.original_duration:.1f}s` (cru) → **`{qc.final_duration:.1f}s`** (editado · economizou `{qc.time_saved_seconds:.1f}s`)
 - **Trilha sonora (auto-ducking):** {f'`{music_track_name}` ({plan.music_mood})' if music_track_name else 'Sem trilha de fundo'}
+- **Olhar na câmera (Eye Contact):** {eye_contact_note or 'Desativado'}
 
 ---
 

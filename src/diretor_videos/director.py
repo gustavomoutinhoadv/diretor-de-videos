@@ -300,12 +300,38 @@ def _fill_motion_cadence(
     return cleaned
 
 
+def snap_keep_segments_to_fps(
+    segments: list[KeepSegment],
+    fps: int = 30,
+    max_duration: Optional[float] = None,
+) -> list[KeepSegment]:
+    """Alinha início e fim de cada corte a múltiplos exatos de frame (elimina deriva A/V)."""
+    out: list[KeepSegment] = []
+    for seg in sorted(segments, key=lambda s: s.start):
+        f_start = max(0, int(round(seg.start * fps)))
+        f_end = int(round(seg.end * fps))
+        if max_duration is not None:
+            f_max = int(max_duration * fps)
+            f_end = min(f_end, f_max)
+        if f_end - f_start < max(3, int(round(0.12 * fps))):
+            continue
+        s = round(f_start / fps, 6)
+        e = round(f_end / fps, 6)
+        if out and s < out[-1].end:
+            s = out[-1].end
+        if e - s < 0.10:
+            continue
+        out.append(KeepSegment(start=s, end=e, reason=seg.reason))
+    return out
+
+
 def sanitize_edit_plan(
     plan: EditPlan,
     transcript: Transcript,
     forced_style: Optional[str] = None,
     editing_preference: Literal["produzido", "equilibrado", "organico"] = "produzido",
     motion_intensity: Literal["alto", "medio", "sutil"] = "alto",
+    fps: int = 30,
 ) -> EditPlan:
     """Valida e higieniza o plano do Gemini contra a duração real, palavras e regras do estilo."""
     chosen: StyleId = plan.chosen_style
@@ -324,7 +350,7 @@ def sanitize_edit_plan(
     style = get_style_spec(chosen)
     duration = max(0.1, transcript.duration)
 
-    # 1. Segmentos de corte (com audio-aware snapping + fallback seguro)
+    # 1. Segmentos de corte (com audio-aware snapping + alinhamento exato a frames CFR)
     keep_segments = _snap_segments_to_words(
         plan.keep_segments, transcript.words, duration=duration, style=style
     )
@@ -332,6 +358,7 @@ def sanitize_edit_plan(
         keep_segments = build_speech_segments_from_words(
             transcript.words, duration=duration, style=style
         )
+    keep_segments = snap_keep_segments_to_fps(keep_segments, fps=fps, max_duration=duration)
 
     # 2. Zoom events (valida os do Gemini + completa cadência frequente se necessário)
     zoom_events: list[ZoomEvent] = []

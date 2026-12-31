@@ -58,6 +58,13 @@ class DirectorConfig:
     music_volume_db: float = -24.0
     enable_sfx: bool = True
 
+    # Correção de olhar para a câmera (reduz aparência de leitura de teleprompter)
+    eye_contact_mode: Literal["off", "local_iris", "nvidia_nim"] = "local_iris"
+    eye_contact_strength: float = 0.65  # 0.0 a 1.0 (0.65 = natural e firme na lente)
+    nvidia_api_key: Optional[str] = field(
+        default_factory=lambda: os.environ.get("NVIDIA_API_KEY")
+    )
+
     # Vídeo & Áudio
     output_width: int = OUTPUT_WIDTH
     output_height: int = OUTPUT_HEIGHT

@@ -66,8 +66,13 @@ def probe_media_info(media_path: Path) -> dict[str, Any]:
         else:
             fps = float(rate_str)
 
+    video_duration = float(video_stream.get("duration", 0.0) or 0.0) if video_stream else 0.0
+    audio_duration = float(audio_stream.get("duration", 0.0) or 0.0) if audio_stream else 0.0
+
     return {
         "duration": duration,
+        "video_duration": video_duration or duration,
+        "audio_duration": audio_duration or duration,
         "width": width,
         "height": height,
         "fps": round(fps, 3),

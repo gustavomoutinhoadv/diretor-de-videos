@@ -226,4 +226,5 @@ class PipelineResult(BaseModel):
     chosen_style: StyleId
     style_rationale: str
     music_track_used: Optional[str] = None
+    eye_contact_note: Optional[str] = None
     qc: QCReport
