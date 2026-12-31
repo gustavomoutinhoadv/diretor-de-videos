@@ -47,7 +47,16 @@ class DirectorConfig:
 
     # Forçar um estilo específico ou deixar o Diretor escolher ("auto")
     forced_style: Optional[str] = None
+    editing_preference: Literal["produzido", "equilibrado", "organico"] = "produzido"
+    motion_intensity: Literal["alto", "medio", "sutil"] = "alto"
     target_platform: Literal["both", "instagram_reels", "tiktok"] = "both"
+
+    # Trilha sonora sem direitos autorais (04_Trilhas) e efeitos sonoros sutis (SFX)
+    music_dir: Optional[Path] = None
+    enable_music: bool = True
+    auto_populate_music: bool = True
+    music_volume_db: float = -24.0
+    enable_sfx: bool = True
 
     # Vídeo & Áudio
     output_width: int = OUTPUT_WIDTH

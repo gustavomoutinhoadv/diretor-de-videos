@@ -189,3 +189,56 @@ def test_end_to_end_many_cuts_and_rotated_phone_video(tmp_path):
     assert res.qc.height == 1920
     assert 6.5 <= res.qc.final_duration <= 8.5
 
+
+def test_end_to_end_clean_editorial_with_royalty_free_music_and_sfx(tmp_path):
+    """Testa geração automática da pasta 04_Trilhas (CC0), auto-ducking, SFX e Clean Editorial."""
+    raw_video = _create_synthetic_talking_head_video(tmp_path / "cru_editorial.mp4", duration=8.0)
+    music_dir = tmp_path / "04_Trilhas"
+    out_dir = tmp_path / "02_Prontos"
+
+    words = [
+        WordTimestamp(word=f"Ponto{i}", start=0.3 + i * 0.45, end=0.68 + i * 0.45)
+        for i in range(15)
+    ]
+    transcript = Transcript(
+        full_text="Primeiro ponto dessa estratégia editorial com movimentos frequentes.",
+        language="pt-BR",
+        duration=8.0,
+        words=words,
+        backend="synthetic_test",
+    )
+
+    cfg = DirectorConfig(
+        gemini_api_key=None,
+        enable_live_trends=False,
+        editing_preference="produzido",
+        motion_intensity="alto",
+        music_dir=music_dir,
+        enable_music=True,
+        auto_populate_music=True,
+        music_volume_db=-24.0,
+        enable_sfx=True,
+        prefer_nvenc=False,
+        face_sample_fps=1.0,
+    )
+
+    res = VideoDirectorPipeline(cfg).process_video(
+        input_video=raw_video,
+        output_dir=out_dir,
+        trends=get_baseline_trends(),
+        transcript=transcript,
+    )
+
+    # Pasta 04_Trilhas foi populada automaticamente com as 4 trilhas CC0 + LEIA-ME
+    assert (music_dir / "LEIA-ME_TRILHAS.txt").exists()
+    mp3s = list(music_dir.glob("*.mp3"))
+    assert len(mp3s) == 4
+
+    assert res.chosen_style == "clean_editorial"
+    assert res.music_track_used == "01_clean_editorial_pad.mp3"
+    assert res.qc.passed is True
+    assert Path(res.output_video).exists()
+    report_text = Path(res.report_path).read_text(encoding="utf-8")
+    assert "01_clean_editorial_pad.mp3" in report_text
+
+

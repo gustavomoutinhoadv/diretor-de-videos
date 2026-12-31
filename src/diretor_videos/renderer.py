@@ -1,4 +1,4 @@
-"""Motor de renderização FFmpeg em 2 estágios (baixo uso de RAM, alta velocidade, NVENC e voz -14 LUFS)."""
+"""Motor de renderização FFmpeg em 2 estágios (RAM constante, NVENC, trilha com auto-ducking, SFX sutis e -14 LUFS)."""
 
 from __future__ import annotations
 
@@ -7,9 +7,12 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from .config import DirectorConfig
+from .director import TimelineMapper
 from .models import EditPlan, KeepSegment, ZoomEvent
+from .music import generate_sfx_assets
 from .reframer import CropBox, ReframePlan
 from .styles import StyleSpec, get_style_spec
 
@@ -59,6 +62,48 @@ def build_render_slices(
             slices.append(RenderSlice(start=a, end=b, zoom_scale=zoom_scale, crop=crop))
 
     return slices
+
+
+def collect_sfx_cues(
+    plan: EditPlan,
+    mapper: TimelineMapper,
+    style: StyleSpec,
+    max_cues: int = 8,
+) -> list[tuple[str, float]]:
+    """Coleta instantes (no tempo editado) para micro-efeitos sonoros sutis (whoosh/pop)."""
+    if not style.use_sfx:
+        return []
+
+    cues: list[tuple[str, float]] = []
+    if style.use_headline_hook and plan.headline_hook and mapper.total_duration >= 1.5:
+        cues.append(("whoosh", 0.06))
+
+    for z in plan.zoom_events:
+        mapped = mapper.map_time(z.start)
+        if mapped is not None and 0.4 <= mapped <= max(0.4, mapper.total_duration - 0.5):
+            cues.append(("whoosh", mapped))
+
+    if style.use_callout_cards:
+        for card in plan.callout_cards:
+            intervals = mapper.map_interval(card.start, card.end)
+            if not intervals:
+                continue
+            cs = intervals[0][0]
+            if style.use_headline_hook and plan.headline_hook and cs < 3.5:
+                cs = 3.5
+            if cs < mapper.total_duration - 0.5:
+                cues.append(("pop", cs))
+
+    # Espaça SFX em pelo menos 1.4s para nunca poluir o áudio
+    cues.sort(key=lambda item: item[1])
+    filtered: list[tuple[str, float]] = []
+    for kind, t in cues:
+        if filtered and (t - filtered[-1][1]) < 1.4:
+            continue
+        filtered.append((kind, round(t, 3)))
+        if len(filtered) >= max_cues:
+            break
+    return filtered
 
 
 def has_nvenc_support() -> bool:
@@ -172,7 +217,6 @@ def _render_single_slice(
 ) -> Path:
     """Extrai e enquadra 1 trecho com seek rápido (-ss antes de -i), usando RAM constante."""
     c = sl.crop
-    # Expressão segura de crop: nunca estoura limites mesmo em vídeos de celular com rotação incomum
     crop_expr = (
         f"crop=w='min(iw,{c.w})':h='min(ih,{c.h})'"
         f":x='min(max(0,{c.x}),iw-min(iw,{c.w}))'"
@@ -233,8 +277,9 @@ def render_edited_video(
     plan: EditPlan,
     reframe: ReframePlan,
     config: DirectorConfig,
+    music_track: Optional[Path] = None,
 ) -> Path:
-    """Executa o render 1080x1920 em 2 estágios (sem estouro de RAM e ~15x mais rápido no Colab)."""
+    """Executa o render 1080x1920 em 2 estágios com trilha sonora (auto-ducking), SFX sutis e -14 LUFS."""
     style: StyleSpec = get_style_spec(plan.chosen_style)
     slices = build_render_slices(plan.keep_segments, plan.zoom_events, reframe)
     if not slices:
@@ -242,17 +287,19 @@ def render_edited_video(
 
     output_video.parent.mkdir(parents=True, exist_ok=True)
     use_nvenc = config.prefer_nvenc and has_nvenc_support()
+    mapper = TimelineMapper(plan.keep_segments)
+    total_dur = max(0.5, mapper.total_duration)
 
     with tempfile.TemporaryDirectory(prefix="diretor_render_") as tmp_name:
         tmp_dir = Path(tmp_name)
 
-        # Copia o vídeo cru para o SSD local se vier do Google Drive (seeks no Drive FUSE são lentos)
+        # Copia o vídeo cru para o SSD local se vier do Google Drive (evita seeks lentos no FUSE)
         local_input = input_video
         if "/drive/" in str(input_video).lower():
             local_input = tmp_dir / f"source{input_video.suffix}"
             shutil.copy2(input_video, local_input)
 
-        # Estágio 1: renderiza cada corte separadamente (RAM constante ~200 MB, seek instantâneo)
+        # Estágio 1: renderiza cada corte separadamente (RAM constante ~200 MB)
         slice_files: list[Path] = []
         for idx, sl in enumerate(slices):
             clip_path = tmp_dir / f"slice_{idx:03d}.mp4"
@@ -266,7 +313,6 @@ def render_edited_video(
             )
             slice_files.append(clip_path)
 
-        # Lista de concatenação para o Estágio 2
         concat_list = tmp_dir / "concat_list.txt"
         concat_lines = [
             f"file '{str(p.resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
@@ -274,7 +320,7 @@ def render_edited_video(
         ]
         concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
-        # Copia o .ass para o SSD local para evitar problemas de caminho/FUSE no filtro libass
+        # Copia .ass para o SSD local
         local_ass = tmp_dir / "captions.ass"
         shutil.copy2(subtitle_ass_path, local_ass)
         ass_escaped = _escape_ffmpeg_filter_path(local_ass)
@@ -283,12 +329,85 @@ def render_edited_video(
             fonts_escaped = _escape_ffmpeg_filter_path(config.fonts_dir)
             ass_filter += f":fontsdir='{fonts_escaped}'"
 
-        audio_post = ["highpass=f=80"]
-        if style.audio_denoise:
-            audio_post.append("afftdn=nf=-25")
-        audio_post.append(f"loudnorm=I={config.target_lufs:.1f}:TP=-1.5:LRA=11")
+        # Prepara entradas e grafo de áudio do Estágio 2 (Voz + Trilha com auto-ducking + SFX sutis)
+        extra_inputs: list[str] = []
+        filter_parts: list[str] = [f"[0:v]{ass_filter},format=yuv420p[vout]"]
 
-        # Estágio 2: concatena no SSD local + queima legendas .ASS + masteriza voz -14 LUFS
+        voice_chain = ["highpass=f=80"]
+        if style.audio_denoise:
+            voice_chain.append("afftdn=nf=-25")
+        voice_chain.append("aformat=sample_rates=48000:channel_layouts=stereo")
+
+        has_music = bool(config.enable_music and music_track and music_track.exists())
+        sfx_cues = (
+            collect_sfx_cues(plan, mapper, style)
+            if (config.enable_sfx and style.use_sfx)
+            else []
+        )
+
+        input_idx = 1
+        mix_labels: list[str] = []
+
+        if has_music:
+            # Copia trilha do Drive para SSD local
+            local_music = tmp_dir / f"music{music_track.suffix}"
+            shutil.copy2(music_track, local_music)
+            music_idx = input_idx
+            input_idx += 1
+            extra_inputs.extend(["-stream_loop", "-1", "-i", str(local_music)])
+
+            # Divide a voz limpa em 2 ramos: um vai para o mix final, outro controla o sidechain auto-ducking
+            filter_parts.append(f"[0:a]{','.join(voice_chain)},asplit=2[voice_mix][voice_sc]")
+
+            music_db = min(-16.0, max(-34.0, float(config.music_volume_db)))
+            fade_out_st = max(0.0, total_dur - min(1.2, total_dur * 0.25))
+            fade_out_d = min(1.2, total_dur * 0.25)
+            filter_parts.append(
+                f"[{music_idx}:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"volume={music_db:.1f}dB,"
+                f"afade=t=in:st=0:d=0.5,"
+                f"afade=t=out:st={fade_out_st:.3f}:d={fade_out_d:.3f}[music_pre]"
+            )
+            filter_parts.append(
+                "[music_pre][voice_sc]sidechaincompress="
+                "threshold=0.02:ratio=6:attack=35:release=350[music_ducked]"
+            )
+            mix_labels.extend(["[voice_mix]", "[music_ducked]"])
+        else:
+            filter_parts.append(f"[0:a]{','.join(voice_chain)}[voice_mix]")
+            mix_labels.append("[voice_mix]")
+
+        if sfx_cues:
+            sfx_files = generate_sfx_assets(tmp_dir)
+            for cue_i, (kind, t_sec) in enumerate(sfx_cues):
+                sfx_path = sfx_files[kind]
+                sfx_in = input_idx
+                input_idx += 1
+                extra_inputs.extend(["-i", str(sfx_path)])
+                delay_ms = max(0, int(round(t_sec * 1000)))
+                sfx_vol = "-19dB" if kind == "whoosh" else "-17dB"
+                lbl = f"[sfx_{cue_i}]"
+                filter_parts.append(
+                    f"[{sfx_in}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                    f"volume={sfx_vol},adelay={delay_ms}|{delay_ms},apad=whole_dur={total_dur:.3f},"
+                    f"atrim=0:{total_dur:.3f}{lbl}"
+                )
+                mix_labels.append(lbl)
+
+        if len(mix_labels) > 1:
+            filter_parts.append(
+                f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0,"
+                f"loudnorm=I={config.target_lufs:.1f}:TP=-1.5:LRA=11[aout]"
+            )
+        else:
+            filter_parts.append(
+                f"[voice_mix]loudnorm=I={config.target_lufs:.1f}:TP=-1.5:LRA=11[aout]"
+            )
+
+        filter_script = tmp_dir / "stage2_filter.txt"
+        filter_script.write_text(";\n".join(filter_parts), encoding="utf-8")
+
         local_output = tmp_dir / "final_output.mp4"
         final_cmd = [
             "ffmpeg",
@@ -302,10 +421,13 @@ def render_edited_video(
             "0",
             "-i",
             str(concat_list),
-            "-vf",
-            f"{ass_filter},format=yuv420p",
-            "-af",
-            ",".join(audio_post),
+            *extra_inputs,
+            "-filter_complex_script",
+            str(filter_script),
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
             *_codec_args(use_nvenc, intermediate=False),
             "-c:a",
             "aac",
@@ -319,7 +441,6 @@ def render_edited_video(
         ]
         _run_ffmpeg(final_cmd, f"finalização {output_video.name}")
 
-        # Copia o arquivo finalizado de uma vez para a pasta de destino (Google Drive ou local)
         shutil.copy2(local_output, output_video)
 
     return output_video

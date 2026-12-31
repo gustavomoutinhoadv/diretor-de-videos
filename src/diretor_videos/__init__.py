@@ -26,4 +26,4 @@ __all__ = [
     "WordTimestamp",
     "get_style_spec",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

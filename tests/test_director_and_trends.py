@@ -117,10 +117,34 @@ def test_sanitize_removes_zooms_and_headline_for_nativo_style():
         zoom_events=[ZoomEvent(start=1.0, end=3.0, scale=1.15)],
         emphasis_words=["Atenção!"],
     )
-    clean = sanitize_edit_plan(raw, transcript)
+    clean = sanitize_edit_plan(raw, transcript, editing_preference="organico")
+    assert clean.chosen_style == "nativo_facetime"
     assert clean.headline_hook is None
     assert clean.zoom_events == []
     assert clean.emphasis_words == ["atenção"]
+
+
+def test_sanitize_upgrades_nativo_to_clean_editorial_when_produzido_and_adds_motion():
+    words = [
+        WordTimestamp(word=f"palavra{i}", start=i * 0.4, end=i * 0.4 + 0.35)
+        for i in range(45)
+    ]
+    transcript = Transcript(
+        full_text=" ".join(w.word for w in words),
+        duration=20.0,
+        words=words,
+    )
+    raw = EditPlan(
+        chosen_style="nativo_facetime",
+        style_rationale="Conversa direta.",
+        content_category="opiniao",
+        keep_segments=[KeepSegment(start=0.0, end=18.0)],
+        zoom_events=[],
+    )
+    clean = sanitize_edit_plan(raw, transcript, editing_preference="produzido", motion_intensity="alto")
+    assert clean.chosen_style == "clean_editorial"
+    # Cadência automática garante múltiplos movimentos de câmera em 18s de vídeo
+    assert len(clean.zoom_events) >= 2
 
 
 def test_trends_cache_roundtrip(tmp_path):

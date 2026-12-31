@@ -40,6 +40,21 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Motor de transcrição palavra-por-palavra.",
     )
+    p_edit.add_argument(
+        "--preferencia",
+        choices=["produzido", "equilibrado", "organico"],
+        default="produzido",
+        help="Preferência do Diretor (padrão: produzido -> Clean Editorial / News / Dinâmico).",
+    )
+    p_edit.add_argument(
+        "--movimentos",
+        choices=["alto", "medio", "sutil"],
+        default="alto",
+        help="Frequência de movimentos de câmera (punch-in zooms).",
+    )
+    p_edit.add_argument("--trilhas", type=Path, default=None, help="Pasta 04_Trilhas sem copyright.")
+    p_edit.add_argument("--sem-trilha", action="store_true", help="Desativa trilha de fundo.")
+    p_edit.add_argument("--sem-sfx", action="store_true", help="Desativa efeitos sonoros sutis.")
     p_edit.add_argument("--sem-busca-tendencias", action="store_true", help="Usa baseline local de tendências.")
 
     # Comando: lote (pasta inteira)
@@ -52,10 +67,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Pasta para onde mover os vídeos crus já finalizados.",
     )
+    p_batch.add_argument("--trilhas", type=Path, default=None, help="Pasta 04_Trilhas sem copyright.")
     p_batch.add_argument(
         "--estilo",
         choices=["auto", *STYLE_CATALOG.keys()],
         default="auto",
+    )
+    p_batch.add_argument(
+        "--preferencia",
+        choices=["produzido", "equilibrado", "organico"],
+        default="produzido",
+    )
+    p_batch.add_argument(
+        "--movimentos",
+        choices=["alto", "medio", "sutil"],
+        default="alto",
     )
     p_batch.add_argument(
         "--rede",
@@ -85,7 +111,12 @@ def main(argv: list[str] | None = None) -> int:
     forced = None if args.estilo == "auto" else args.estilo
     cfg = DirectorConfig(
         forced_style=forced,
+        editing_preference=getattr(args, "preferencia", "produzido"),
+        motion_intensity=getattr(args, "movimentos", "alto"),
         target_platform=args.rede,
+        music_dir=getattr(args, "trilhas", None),
+        enable_music=not getattr(args, "sem_trilha", False),
+        enable_sfx=not getattr(args, "sem_sfx", False),
         transcribe_backend=getattr(args, "transcritor", "auto"),
         enable_live_trends=not getattr(args, "sem_busca_tendencias", False),
     )

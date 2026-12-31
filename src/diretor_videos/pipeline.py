@@ -10,6 +10,7 @@ from typing import Callable, Optional
 from .config import SUPPORTED_VIDEO_EXTENSIONS, DirectorConfig
 from .director import TimelineMapper, direct_edit_plan
 from .models import EditPlan, PipelineResult, Transcript, TrendRadar
+from .music import ensure_royalty_free_music_folder, list_music_tracks, resolve_music_track
 from .qc import run_quality_audit, write_director_report
 from .reframer import analyze_reframe
 from .renderer import render_edited_video
@@ -22,10 +23,22 @@ ProgressCallback = Callable[[str], None]
 
 
 class VideoDirectorPipeline:
-    """Executa o fluxo completo: Transcrição -> Tendências -> Direção -> 9:16 -> Render -> QC."""
+    """Executa o fluxo completo: Transcrição -> Tendências -> Direção -> 9:16 -> Trilha/SFX -> Render -> QC."""
 
     def __init__(self, config: Optional[DirectorConfig] = None) -> None:
         self.config = config or DirectorConfig()
+
+    def _prepare_music_tracks(self, log: ProgressCallback) -> list[Path]:
+        if not self.config.enable_music or not self.config.music_dir:
+            return []
+        music_dir = Path(self.config.music_dir)
+        if self.config.auto_populate_music:
+            tracks = ensure_royalty_free_music_folder(music_dir)
+        else:
+            tracks = list_music_tracks(music_dir)
+        if tracks:
+            log(f"      Trilhas sem direitos autorais disponíveis ({len(tracks)}): {', '.join(t.name for t in tracks[:5])}")
+        return tracks
 
     def process_video(
         self,
@@ -55,11 +68,12 @@ class VideoDirectorPipeline:
             work_dir = Path(temp_ctx.name)
 
         try:
-            # 1. Radar de Tendências (Instagram Reels + TikTok)
+            # 1. Radar de Tendências + Pasta de Trilhas sem direitos autorais
             if trends is None:
                 log("[1/6] Consultando Radar de Tendências (Instagram Reels + TikTok)...")
                 trends = fetch_live_trends(self.config)
             log(f"      Tendências prontas ({trends.updated_at} · {trends.source}).")
+            available_tracks = self._prepare_music_tracks(log)
 
             # 2. Transcrição palavra-por-palavra
             if transcript is None:
@@ -70,12 +84,30 @@ class VideoDirectorPipeline:
                 f"({transcript.words_per_minute} ppm, {transcript.duration:.1f}s)."
             )
 
-            # 3. Cérebro Diretor (Gemini escolhe estilo + limpa erros + planeja zooms/destaques)
+            # 3. Cérebro Diretor (Gemini escolhe estilo + trilha + limpa erros + planeja zooms/cards)
             if plan is None:
                 log("[3/6] Gemini Diretor analisando fala e escolhendo melhor estilo...")
-                plan = direct_edit_plan(transcript, trends, self.config)
+                plan = direct_edit_plan(
+                    transcript,
+                    trends,
+                    self.config,
+                    available_tracks=[t.name for t in available_tracks] if available_tracks else None,
+                )
             style = get_style_spec(plan.chosen_style)
-            log(f"      Estilo escolhido: {style.display_name} ({plan.chosen_style}).")
+            chosen_music = (
+                resolve_music_track(
+                    self.config.music_dir,
+                    requested_name=plan.selected_music_track,
+                    style_id=plan.chosen_style,
+                )
+                if self.config.enable_music
+                else None
+            )
+            log(
+                f"      Estilo escolhido: {style.display_name} ({plan.chosen_style}) | "
+                f"Zooms: {len(plan.zoom_events)} | Cards: {len(plan.callout_cards)} | "
+                f"Trilha: {chosen_music.name if chosen_music else 'sem trilha'}."
+            )
 
             # 4. Enquadramento inteligente 9:16 (rastreamento facial)
             log("[4/6] Analisando enquadramento 9:16 (detecção facial)...")
@@ -90,7 +122,7 @@ class VideoDirectorPipeline:
             )
 
             # 5. Mapeamento da linha do tempo + geração das legendas .ASS
-            log("[5/6] Gerando legendas sincronizadas e overlays dentro das safe zones...")
+            log("[5/6] Gerando legendas animadas e cartões dentro das safe zones...")
             mapper = TimelineMapper(plan.keep_segments)
             stem = input_path.stem
             style_tag = plan.chosen_style
@@ -109,8 +141,8 @@ class VideoDirectorPipeline:
             )
             plan_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
 
-            # 6. Renderização final + Auto-Auditoria de Qualidade (QC)
-            log("[6/6] Renderizando vídeo final 1080x1920 + áudio -14 LUFS e rodando QC...")
+            # 6. Renderização final + Trilha com auto-ducking + SFX + Auto-Auditoria (QC)
+            log("[6/6] Renderizando vídeo final 1080x1920 + trilha (auto-ducking) + -14 LUFS e QC...")
             render_edited_video(
                 input_video=input_path,
                 subtitle_ass_path=subtitle_path,
@@ -118,6 +150,7 @@ class VideoDirectorPipeline:
                 plan=plan,
                 reframe=reframe,
                 config=self.config,
+                music_track=chosen_music,
             )
             qc = run_quality_audit(
                 output_video=output_video,
@@ -133,6 +166,7 @@ class VideoDirectorPipeline:
                 trends=trends,
                 reframe=reframe,
                 qc=qc,
+                music_track_name=chosen_music.name if chosen_music else None,
             )
             log(
                 f"      Concluído! {output_video.name} "
@@ -147,6 +181,7 @@ class VideoDirectorPipeline:
                 report_path=str(report_path),
                 chosen_style=plan.chosen_style,
                 style_rationale=plan.style_rationale,
+                music_track_used=chosen_music.name if chosen_music else None,
                 qc=qc,
             )
         finally:

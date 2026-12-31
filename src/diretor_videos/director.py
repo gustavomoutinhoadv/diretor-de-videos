@@ -1,10 +1,10 @@
-"""Cérebro Diretor com Gemini (gemini-helium) + mapeamento preciso de linha do tempo."""
+"""Cérebro Diretor com Gemini (gemini-helium) + mapeamento preciso de linha do tempo e cadência de movimento."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Optional
+from typing import Literal, Optional
 
 from .config import DirectorConfig
 from .models import (
@@ -63,6 +63,14 @@ class TimelineMapper:
             if seg.raw_start - 0.03 <= raw_time <= seg.raw_end + 0.03:
                 clamped = min(max(raw_time, seg.raw_start), seg.raw_end)
                 return round(seg.edit_start + (clamped - seg.raw_start), 3)
+        return None
+
+    def unmap_time(self, edit_time: float) -> Optional[float]:
+        """Converte um instante no vídeo editado de volta para o timestamp no vídeo cru."""
+        for seg in self.segments:
+            if seg.edit_start - 0.02 <= edit_time <= seg.edit_end + 0.02:
+                clamped = min(max(edit_time, seg.edit_start), seg.edit_end)
+                return round(seg.raw_start + (clamped - seg.edit_start), 3)
         return None
 
     def map_interval(self, raw_start: float, raw_end: float) -> list[tuple[float, float]]:
@@ -200,12 +208,10 @@ def _snap_segments_to_words(
             w for w in words if ((w.start + w.end) / 2.0) >= seg.start and ((w.start + w.end) / 2.0) <= seg.end
         ]
         if not inside:
-            # Mantém o segmento se não houver palavras dentro (ex.: reação visual curta)
             if seg.end - seg.start >= 0.35:
                 snapped.append(seg)
             continue
 
-        # Também remove pausas longas INTERNAS ao segmento conforme o ritmo do estilo
         sub_start = max(0.0, inside[0].start - style.segment_pad_before)
         sub_end = min(duration, inside[0].end + style.segment_pad_after)
         for prev, curr in zip(inside, inside[1:]):
@@ -228,15 +234,93 @@ def _snap_segments_to_words(
     return _merge_and_clamp_segments(snapped, duration=duration, merge_gap=style.merge_gap)
 
 
+def _fill_motion_cadence(
+    existing_zooms: list[ZoomEvent],
+    keep_segments: list[KeepSegment],
+    style: StyleSpec,
+    motion_intensity: Literal["alto", "medio", "sutil"] = "alto",
+) -> list[ZoomEvent]:
+    """Garante cadência visual frequente sem trechos estáticos longos nos estilos produzidos."""
+    if not style.allow_punch_zoom or style.max_zoom_events <= 0 or not keep_segments:
+        return []
+
+    mapper = TimelineMapper(keep_segments)
+    total_edit = mapper.total_duration
+    if total_edit < 3.5:
+        return existing_zooms
+
+    mult = {"alto": 1.0, "medio": 1.4, "sutil": 1.9}.get(motion_intensity, 1.0)
+    cadence = max(2.6, style.zoom_cadence_seconds * mult)
+    zoom_dur = min(3.2, max(2.0, cadence * 0.62))
+
+    # Mapeia zooms já propostos pelo Gemini para a linha do tempo editada
+    occupied_edit: list[tuple[float, float]] = []
+    for z in existing_zooms:
+        for es, ee in mapper.map_interval(z.start, z.end):
+            occupied_edit.append((es, ee))
+
+    combined = list(existing_zooms)
+    cursor = 2.2  # deixa o gancho inicial respirar em plano médio nos primeiros ~2s
+    toggle = 0
+
+    while cursor + 1.4 < total_edit and len(combined) < style.max_zoom_events:
+        cand_end = min(total_edit - 0.3, cursor + zoom_dur)
+        # Verifica se já existe zoom próximo dessa janela
+        has_nearby = any(
+            not (cand_end + 1.2 < os or cursor - 1.2 > oe)
+            for os, oe in occupied_edit
+        )
+        if not has_nearby:
+            raw_s = mapper.unmap_time(cursor)
+            raw_e = mapper.unmap_time(cand_end)
+            if raw_s is not None and raw_e is not None and raw_e - raw_s >= 1.2:
+                # Alterna levemente a intensidade (ex.: 1.09x / 1.13x) para ritmo orgânico
+                scale_bump = 0.02 if (toggle % 2 == 1) else 0.0
+                scale = min(1.16, round(style.default_zoom_scale + scale_bump, 3))
+                combined.append(
+                    ZoomEvent(
+                        start=round(raw_s, 3),
+                        end=round(raw_e, 3),
+                        scale=scale,
+                        reason="cadencia_dinamica",
+                    )
+                )
+                occupied_edit.append((cursor, cand_end))
+                toggle += 1
+        cursor += cadence + 1.6
+
+    # Reordena e remove eventuais sobreposições no tempo cru
+    cleaned: list[ZoomEvent] = []
+    for z in sorted(combined, key=lambda item: item.start):
+        if cleaned and z.start < cleaned[-1].end + 0.35:
+            continue
+        cleaned.append(z)
+        if len(cleaned) >= style.max_zoom_events:
+            break
+    return cleaned
+
+
 def sanitize_edit_plan(
     plan: EditPlan,
     transcript: Transcript,
     forced_style: Optional[str] = None,
+    editing_preference: Literal["produzido", "equilibrado", "organico"] = "produzido",
+    motion_intensity: Literal["alto", "medio", "sutil"] = "alto",
 ) -> EditPlan:
     """Valida e higieniza o plano do Gemini contra a duração real, palavras e regras do estilo."""
     chosen: StyleId = plan.chosen_style
+    rationale = plan.style_rationale.strip()
+
     if forced_style and forced_style in STYLE_CATALOG:
         chosen = forced_style  # type: ignore[assignment]
+    elif editing_preference == "produzido" and chosen == "nativo_facetime":
+        # Honra a preferência do usuário por estilos produzidos (promove para Clean Editorial)
+        chosen = "clean_editorial"
+        rationale = (
+            "Promovido para Clean Editorial conforme sua preferência por estilos mais produzidos "
+            f"(com movimentos de câmera, trilha suave e cartões). {rationale}"
+        )
+
     style = get_style_spec(chosen)
     duration = max(0.1, transcript.duration)
 
@@ -249,7 +333,7 @@ def sanitize_edit_plan(
             transcript.words, duration=duration, style=style
         )
 
-    # 2. Zoom events (respeitando limites do estilo escolhido)
+    # 2. Zoom events (valida os do Gemini + completa cadência frequente se necessário)
     zoom_events: list[ZoomEvent] = []
     if style.allow_punch_zoom and style.max_zoom_events > 0:
         for z in sorted(plan.zoom_events, key=lambda item: item.start):
@@ -257,45 +341,34 @@ def sanitize_edit_plan(
             e = max(0.0, min(duration, z.end))
             if e - s < 0.8:
                 continue
-            if zoom_events and s < zoom_events[-1].end + 0.5:
+            if zoom_events and s < zoom_events[-1].end + 0.4:
                 continue
-            scale = min(max(z.scale, 1.05), 1.18)
+            scale = min(max(z.scale, 1.06), 1.18)
             zoom_events.append(
                 ZoomEvent(start=round(s, 3), end=round(e, 3), scale=round(scale, 3), reason=z.reason)
             )
             if len(zoom_events) >= style.max_zoom_events:
                 break
 
-        # Se o estilo pede zoom dinâmico mas o LLM não gerou nenhum, cria zooms espaçados
-        if not zoom_events and duration >= 6.0 and keep_segments:
-            mapper = TimelineMapper(keep_segments)
-            if mapper.total_duration >= 6.0:
-                # Zoom curto no segundo bloco de fala
-                target_raw_s = keep_segments[0].start + min(3.0, keep_segments[0].end - keep_segments[0].start)
-                target_raw_e = min(duration, target_raw_s + 2.5)
-                if target_raw_e - target_raw_s >= 1.0:
-                    zoom_events.append(
-                        ZoomEvent(
-                            start=round(target_raw_s, 3),
-                            end=round(target_raw_e, 3),
-                            scale=style.default_zoom_scale,
-                            reason="quebra_padrao_visual",
-                        )
-                    )
+        zoom_events = _fill_motion_cadence(
+            existing_zooms=zoom_events,
+            keep_segments=keep_segments,
+            style=style,
+            motion_intensity=motion_intensity,
+        )
 
     # 3. Headline hook
     headline_hook = (plan.headline_hook or "").strip() or None
     if not style.use_headline_hook:
         headline_hook = None
     elif headline_hook:
-        # Limita a no máximo 8 palavras para não estourar o banner
         headline_words = headline_hook.split()
         headline_hook = " ".join(headline_words[:8])
 
     # 4. Callout cards
     callout_cards: list[CalloutCard] = []
-    if style.use_callout_cards:
-        for card in sorted(plan.callout_cards, key=lambda c: c.start)[:3]:
+    if style.use_callout_cards and style.max_callout_cards > 0:
+        for card in sorted(plan.callout_cards, key=lambda c: c.start)[: style.max_callout_cards]:
             s = max(0.0, min(duration, card.start))
             e = max(0.0, min(duration, card.end))
             text = " ".join(card.text.strip().split()[:7])
@@ -315,7 +388,7 @@ def sanitize_edit_plan(
 
     return EditPlan(
         chosen_style=chosen,
-        style_rationale=plan.style_rationale.strip(),
+        style_rationale=rationale,
         content_category=plan.content_category.strip() or "geral",
         detected_mistakes_removed=plan.detected_mistakes_removed,
         headline_hook=headline_hook,
@@ -323,6 +396,8 @@ def sanitize_edit_plan(
         zoom_events=zoom_events,
         emphasis_words=emphasis_words,
         callout_cards=callout_cards,
+        selected_music_track=(plan.selected_music_track or "").strip() or None,
+        music_mood=(plan.music_mood or "editorial_suave").strip(),
         target_platform_notes=plan.target_platform_notes.strip(),
     )
 
@@ -331,6 +406,8 @@ def heuristic_edit_plan(
     transcript: Transcript,
     trends: TrendRadar,
     forced_style: Optional[str] = None,
+    editing_preference: Literal["produzido", "equilibrado", "organico"] = "produzido",
+    motion_intensity: Literal["alto", "medio", "sutil"] = "alto",
 ) -> EditPlan:
     """Plano heurístico determinístico (fallback sem API ou para testes offline)."""
     text_lower = transcript.full_text.lower()
@@ -339,32 +416,38 @@ def heuristic_edit_plan(
         chosen = forced_style  # type: ignore[assignment]
         rationale = f"Estilo `{chosen}` selecionado manualmente pelo usuário."
         category = "manual"
+    elif editing_preference == "organico":
+        chosen = "nativo_facetime"
+        rationale = "Modo orgânico selecionado: acabamento estilo FaceTime limpo e natural."
+        category = "opiniao"
     elif any(k in text_lower for k in ("lei", "notícia", "aprovou", "governo", "bilhões", "milhões", "%", "mudou", "urgente")):
         chosen = "caption_news"
         rationale = (
             "O vídeo traz fatos, números ou mudanças relevantes; pelas tendências atuais, "
-            "o estilo Caption News com manchete no topo e destaque em palavras-chave maximiza retenção."
+            "o estilo Caption News com manchete no topo, trilha sutil e zooms de autoridade maximiza retenção."
         )
         category = "noticia_analise"
-    elif any(k in text_lower for k in ("primeiro", "segundo", "passo", "erro", "dica", "como ", "estratégia")):
-        chosen = "clean_editorial"
-        rationale = (
-            "A fala tem estrutura didática/explicativa; o estilo Clean Editorial entrega "
-            "autoridade e clareza visual alinhadas ao que performa melhor no Instagram Reels."
-        )
-        category = "tutorial_lista"
-    elif transcript.duration <= 38.0 and transcript.words_per_minute >= 135:
+    elif transcript.duration <= 35.0 and transcript.words_per_minute >= 140:
         chosen = "dinamico_retencao"
         rationale = (
-            "Vídeo curto com ritmo acelerado; o estilo Dinâmico Alta Retenção com jump-cuts "
-            "e legenda palavra-por-palavra potencializa retenção em público frio no TikTok."
+            "Vídeo curto com ritmo acelerado; o estilo Dinâmico Alta Retenção com jump-cuts, "
+            "zooms frequentes e legenda palavra-por-palavra potencializa retenção em público frio."
         )
         category = "dica_rapida"
+    elif editing_preference == "produzido" or any(
+        k in text_lower for k in ("primeiro", "segundo", "passo", "erro", "dica", "como ", "estratégia")
+    ):
+        chosen = "clean_editorial"
+        rationale = (
+            "Selecionado Clean Editorial (preferência por acabamento produzido): tipografia elegante, "
+            "movimentos frequentes de câmera, cartões editoriais e trilha sonora com auto-ducking."
+        )
+        category = "editorial_autoridade"
     else:
         chosen = "nativo_facetime"
         rationale = (
-            "Fala conversacional direta para a câmera; a principal tendência atual no Reels e "
-            "TikTok para esse formato é o estilo Nativo/Hyper-Personal que maximiza autenticidade."
+            "Fala conversacional direta para a câmera; no modo equilibrado, o estilo Nativo/Hyper-Personal "
+            "maximiza autenticidade."
         )
         category = "opiniao"
 
@@ -376,13 +459,12 @@ def heuristic_edit_plan(
     first_words = [w.word for w in transcript.words[:6]]
     headline = " ".join(first_words).strip(".,;:") if style.use_headline_hook and first_words else None
 
-    # Seleciona palavras mais longas como destaque
     candidate_words = [
         re.sub(r"[^\wÀ-ÿ]", "", w.word)
         for w in transcript.words
         if len(re.sub(r"[^\wÀ-ÿ]", "", w.word)) >= 6
     ]
-    emphasis = list(dict.fromkeys(w.lower() for w in candidate_words))[:8]
+    emphasis = list(dict.fromkeys(w.lower() for w in candidate_words))[:10]
 
     raw_plan = EditPlan(
         chosen_style=chosen,
@@ -396,23 +478,38 @@ def heuristic_edit_plan(
         zoom_events=[],
         emphasis_words=emphasis,
         callout_cards=[],
+        selected_music_track=None,
+        music_mood=f"{chosen}_suave",
         target_platform_notes=(
-            f"Tendências aplicadas ({trends.updated_at}): gancho imediato no primeiro segundo "
-            "e legendas dentro das safe zones do Instagram Reels e TikTok."
+            f"Tendências aplicadas ({trends.updated_at}): gancho imediato no primeiro segundo, "
+            "movimentos frequentes de câmera e legendas dentro das safe zones."
         ),
     )
-    return sanitize_edit_plan(raw_plan, transcript=transcript, forced_style=forced_style)
+    return sanitize_edit_plan(
+        raw_plan,
+        transcript=transcript,
+        forced_style=forced_style,
+        editing_preference=editing_preference,
+        motion_intensity=motion_intensity,
+    )
 
 
 def direct_edit_plan(
     transcript: Transcript,
     trends: TrendRadar,
     config: DirectorConfig,
+    available_tracks: Optional[list[str]] = None,
 ) -> EditPlan:
     """Usa Gemini (gemini-helium) como Diretor de Vídeos para gerar o plano completo de edição."""
     api_key = config.resolve_api_key()
     if not api_key:
-        return heuristic_edit_plan(transcript, trends, forced_style=config.forced_style)
+        return heuristic_edit_plan(
+            transcript,
+            trends,
+            forced_style=config.forced_style,
+            editing_preference=config.editing_preference,
+            motion_intensity=config.motion_intensity,
+        )
 
     from google import genai
 
@@ -423,8 +520,29 @@ def direct_edit_plan(
     if config.forced_style and config.forced_style in STYLE_CATALOG:
         forced_clause = (
             f"\nREGRA OBRIGATÓRIA DO USUÁRIO: use exatamente `chosen_style = \"{config.forced_style}\"`, "
-            "adaptando todo o plano (cortes, zooms, headline e destaques) para esse estilo.\n"
+            "adaptando todo o plano (cortes, zooms, headline, cards e trilha) para esse estilo.\n"
         )
+    elif config.editing_preference == "produzido":
+        forced_clause = (
+            "\nPREFERÊNCIA DO CRIADOR (IMPORTANTE): o criador prefere **estilos mais produzidos** "
+            "com movimentos frequentes, manchete, cartões editoriais e trilha sonora de fundo. "
+            "Priorize **`clean_editorial`**, **`caption_news`** (quando houver fatos/leis/dados/notícias) "
+            "ou **`dinamico_retencao`** (para vídeos curtos e enérgicos). "
+            "NÃO escolha `nativo_facetime` neste modo — para falas opinativas ou explicativas gerais, "
+            "prefira **`clean_editorial`**.\n"
+        )
+    elif config.editing_preference == "organico":
+        forced_clause = (
+            "\nPREFERÊNCIA DO CRIADOR: priorize acabamento orgânico/intimista (`nativo_facetime`).\n"
+        )
+
+    tracks_clause = (
+        "\n## TRILHAS SEM DIREITOS AUTORAIS DISPONÍVEIS EM `04_Trilhas`\n"
+        + "\n".join(f"- `{name}`" for name in available_tracks)
+        + "\nEscolha em `selected_music_track` o nome EXATO da trilha que melhor combina com o estilo e tom do vídeo.\n"
+        if available_tracks
+        else "\n(Nenhuma trilha customizada listada; preencha `music_mood` conforme o clima do vídeo.)\n"
+    )
 
     platform_map = {
         "both": "Instagram Reels e TikTok simultaneamente",
@@ -437,7 +555,7 @@ def direct_edit_plan(
         "(pessoa falando direto para a câmera) para Instagram Reels e TikTok no Brasil. "
         "Seu trabalho é APENAS a direção de edição: analisar o vídeo cru transcrito, limpar erros "
         "de gravação/takes repetidos/pausas mortas, escolher o melhor estilo de acabamento baseado "
-        "nas tendências atuais das duas redes e devolver um EditPlan JSON preciso."
+        "nas tendências atuais das duas redes e nas preferências do criador, e devolver um EditPlan JSON preciso."
     )
 
     prompt = f"""
@@ -446,6 +564,7 @@ def direct_edit_plan(
 - Velocidade média de fala: {transcript.words_per_minute} palavras/minuto
 - Pausas longas detectadas: {transcript.long_pauses_count}
 - Plataforma alvo: {platform_map.get(config.target_platform, "Instagram Reels e TikTok")}
+- Intensidade de movimento desejada: `{config.motion_intensity}`
 
 ## RADAR DE TENDÊNCIAS RECENTES ({trends.updated_at} · fonte: {trends.source})
 - Instagram Reels: {trends.summary_instagram}
@@ -457,25 +576,24 @@ def direct_edit_plan(
 
 ## ESTILOS DE ACABAMENTO DISPONÍVEIS NO ROBÔ
 {format_catalog_for_prompt()}
-{forced_clause}
+{forced_clause}{tracks_clause}
 ## TRANSCRIÇÃO COM TIMESTAMPS E PAUSAS
 {annotated_transcript}
 
 ## SUAS TAREFAS COMO DIRETOR
-1. **Escolher o melhor estilo (`chosen_style`)** entre os 4 acima cruzando o conteúdo/tom do vídeo com o Radar de Tendências. Justifique claramente em `style_rationale` (em português do Brasil).
+1. **Escolher o melhor estilo (`chosen_style`)** entre os 4 acima cruzando o conteúdo/tom do vídeo com o Radar de Tendências e a preferência do criador. Justifique claramente em `style_rationale` (em português do Brasil).
 2. **Limpar erros de gravação (`keep_segments`)**:
    - Se o apresentador errou uma frase, parou e recomeçou a mesma ideia, DESCARTE a tentativa errada e mantenha apenas o take limpo!
    - Remova silêncio inicial antes da primeira palavra, silêncio final e pausas mortas longas.
-   - Se houver saudação genérica vazia no começo ("oi gente, tudo bem, hoje eu queria...") seguida de uma frase forte, prefira começar direto no gancho se fizer sentido sem quebrar a frase.
    - Mantenha a ordem cronológica e timestamps exatos dentro de `[0.0, {transcript.duration:.2f}]`.
    - Liste em `detected_mistakes_removed` o que foi removido.
-3. **Ritmo visual (`zoom_events`)**:
-   - Se o estilo for `nativo_facetime`, deixe `zoom_events` vazio (naturalidade).
-   - Para `clean_editorial`, `caption_news` ou `dinamico_retencao`, marque de 2 a 6 trechos estratégicos (duração 2s a 4s cada) para punch-in zoom (ex.: gancho, dado importante, virada de argumento).
-4. **Legenda e Overlays**:
-   - Escolha `emphasis_words`: 6 a 15 palavras-chave impactantes faladas no vídeo para ganhar cor de destaque.
-   - Crie `headline_hook` (máximo 6 palavras, direto e forte) se o estilo usar manchete inicial (`clean_editorial`, `caption_news` ou `dinamico_retencao`).
-   - Crie até 2 `callout_cards` curtos apenas se o estilo for `clean_editorial` ou `caption_news` e houver dados/pontos numerados claros.
+3. **Movimento e ritmo visual frequente (`zoom_events`)**:
+   - Para `clean_editorial`, `caption_news` ou `dinamico_retencao`, crie **movimentos frequentes de câmera** (um *punch-in zoom* de 2s a 3.5s a cada ~4 segundos de vídeo, escala `1.09` a `1.15`, marcando viradas de frase, argumentos fortes, números e fechamento).
+4. **Legenda, Manchete, Cartões e Trilha**:
+   - Escolha `emphasis_words`: 8 a 18 palavras-chave impactantes faladas no vídeo para ganhar cor de destaque.
+   - Crie `headline_hook` (máximo 6 palavras, forte e chamativo) nos primeiros 3s para estilos produzidos.
+   - Crie de **2 a 5 `callout_cards`** curtos (máx. 5 palavras + etiqueta curta como `PONTO 1`, `DADO`, `ATENÇÃO`, `RESUMO`) distribuídos ao longo do vídeo (após os 3.5s iniciais) para reforçar visualmente cada ideia principal em `clean_editorial` ou `caption_news`.
+   - Escolha `selected_music_track` (dentre as trilhas listadas acima) e `music_mood`.
 """.strip()
 
     interaction = client.interactions.create(
@@ -490,4 +608,10 @@ def direct_edit_plan(
         },
     )
     raw_plan = EditPlan.model_validate_json(interaction.output_text)
-    return sanitize_edit_plan(raw_plan, transcript=transcript, forced_style=config.forced_style)
+    return sanitize_edit_plan(
+        raw_plan,
+        transcript=transcript,
+        forced_style=config.forced_style,
+        editing_preference=config.editing_preference,
+        motion_intensity=config.motion_intensity,
+    )

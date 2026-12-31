@@ -26,11 +26,14 @@ class StyleSpec:
     allow_punch_zoom: bool
     default_zoom_scale: float
     max_zoom_events: int
+    zoom_cadence_seconds: float  # intervalo alvo entre movimentos de câmera
     eye_line_ratio: float        # posição vertical alvo dos olhos (0.30-0.36)
 
-    # Cor e Áudio (filtros FFmpeg)
+    # Cor e Áudio (filtros FFmpeg + trilha/SFX)
     color_filter: str            # filtro eq/unsharp leve (ou "" para natural)
     audio_denoise: bool
+    default_music_db: float      # volume base da trilha antes do sidechain auto-ducking
+    use_sfx: bool                # efeitos sonoros sutis (whoosh/pop) nas viradas
 
     # Legendas (estilo ASS para canvas 1080x1920)
     font_name: str
@@ -58,6 +61,7 @@ class StyleSpec:
     headline_accent_color: str
     headline_text_color: str
     use_callout_cards: bool
+    max_callout_cards: int
 
 
 STYLE_CATALOG: dict[StyleId, StyleSpec] = {
@@ -70,19 +74,21 @@ STYLE_CATALOG: dict[StyleId, StyleSpec] = {
             "e legenda limpa estilo nativo."
         ),
         best_when=(
-            "Opinião forte (hot take), bastidores, conselho pessoal, conversa "
-            "olho no olho onde autenticidade e confiança vencem produção exagerada."
+            "Apenas quando o usuário escolher modo orgânico/FaceTime ou desabafo muito íntimo."
         ),
-        min_pause_to_cut=0.65,
-        segment_pad_before=0.08,
-        segment_pad_after=0.10,
-        merge_gap=0.42,
+        min_pause_to_cut=0.60,
+        segment_pad_before=0.07,
+        segment_pad_after=0.09,
+        merge_gap=0.38,
         allow_punch_zoom=False,
         default_zoom_scale=1.0,
         max_zoom_events=0,
+        zoom_cadence_seconds=99.0,
         eye_line_ratio=0.35,
         color_filter="",
         audio_denoise=True,
+        default_music_db=-28.0,
+        use_sfx=False,
         font_name="DejaVu Sans",
         font_size=50,
         bold=True,
@@ -93,10 +99,10 @@ STYLE_CATALOG: dict[StyleId, StyleSpec] = {
         border_style=3,
         outline_width=12.0,
         shadow_depth=0.0,
-        primary_color="&H00FFFFFF",      # branco puro
-        highlight_color="&H00FFFFFF",    # mantém limpo, sem piscar
-        emphasis_color="&H00A5F3FC",     # creme/amarelo muito suave
-        outline_color="&H66000000",      # pílula preta translúcida (40% opacidade)
+        primary_color="&H00FFFFFF",
+        highlight_color="&H00FFFFFF",
+        emphasis_color="&H00A5F3FC",
+        outline_color="&H66000000",
         back_color="&H66000000",
         word_pop_animation=False,
         karaoke_highlight=False,
@@ -105,29 +111,34 @@ STYLE_CATALOG: dict[StyleId, StyleSpec] = {
         headline_accent_color="&H00FFFFFF",
         headline_text_color="&H00FFFFFF",
         use_callout_cards=False,
+        max_callout_cards=0,
     ),
     "clean_editorial": StyleSpec(
         id="clean_editorial",
-        display_name="Clean Editorial (Clean OS / Minimalista)",
+        display_name="Clean Editorial (Clean OS / Minimalista Produzido)",
         short_description=(
             "Visual sofisticado estilo Apple/Ali Abdaal: cortes precisos, "
-            "punch-in zooms suaves (1.08x), cor levemente polida, legenda moderna "
-            "com destaque sutil na palavra ativa e cartões minimalistas."
+            "punch-in zooms frequentes (1.10x) a cada virada de ideia, cor polida, "
+            "legenda moderna com pop-in suave na palavra ativa, manchete de abertura, "
+            "cartões editoriais minimalistas, trilha com auto-ducking e SFX sutis."
         ),
         best_when=(
-            "Conteúdo educativo, autoridade profissional, explicação estruturada, "
-            "estratégias, carreira, direito ou negócios."
+            "Conteúdo educativo, opinião qualificada, autoridade profissional, "
+            "explicações estruturadas, direito, política, estratégias e negócios."
         ),
-        min_pause_to_cut=0.40,
-        segment_pad_before=0.06,
-        segment_pad_after=0.07,
-        merge_gap=0.25,
+        min_pause_to_cut=0.36,
+        segment_pad_before=0.05,
+        segment_pad_after=0.06,
+        merge_gap=0.22,
         allow_punch_zoom=True,
-        default_zoom_scale=1.08,
-        max_zoom_events=5,
+        default_zoom_scale=1.10,
+        max_zoom_events=12,
+        zoom_cadence_seconds=4.2,
         eye_line_ratio=0.34,
-        color_filter="eq=contrast=1.04:saturation=1.04:brightness=0.01",
+        color_filter="eq=contrast=1.05:saturation=1.05:brightness=0.01",
         audio_denoise=True,
+        default_music_db=-24.0,
+        use_sfx=True,
         font_name="DejaVu Sans",
         font_size=56,
         bold=True,
@@ -136,20 +147,21 @@ STYLE_CATALOG: dict[StyleId, StyleSpec] = {
         max_chars_per_line=22,
         margin_v=480,
         border_style=1,
-        outline_width=3.2,
-        shadow_depth=2.5,
-        primary_color="&H00F5F5F5",      # off-white elegante
-        highlight_color="&H0047C1FF",    # âmbar dourado suave (BGR)
-        emphasis_color="&H00FAF089",     # azul gelo / destaque editorial
-        outline_color="&H20111111",      # contorno escuro fino
+        outline_width=3.5,
+        shadow_depth=2.8,
+        primary_color="&H00F8FAFC",      # branco elegante
+        highlight_color="&H0047C1FF",    # âmbar dourado (BGR)
+        emphasis_color="&H00FAF089",     # destaque editorial azul/dourado claro
+        outline_color="&H18111111",      # contorno escuro limpo
         back_color="&H80000000",
-        word_pop_animation=False,
+        word_pop_animation=True,
         karaoke_highlight=True,
         use_headline_hook=True,
-        headline_bg_color="&H2818181B",  # vidro escuro minimalista
+        headline_bg_color="&H2018181B",  # vidro escuro minimalista
         headline_accent_color="&H0047C1FF",
         headline_text_color="&H00FFFFFF",
         use_callout_cards=True,
+        max_callout_cards=5,
     ),
     "caption_news": StyleSpec(
         id="caption_news",
@@ -157,22 +169,26 @@ STYLE_CATALOG: dict[StyleId, StyleSpec] = {
         short_description=(
             "Cara de reportagem investigativa e manchete: banner forte no topo "
             "nos 3 primeiros segundos, legendas grandes em bloco com palavras-chave "
-            "em amarelo/vermelho, cartões de fonte/dado e zooms de autoridade."
+            "em amarelo/vermelho, cartões de fonte/dado, zooms frequentes de autoridade, "
+            "trilha com pulso sutil e SFX jornalísticos."
         ),
         best_when=(
             "Notícias recentes, mudanças em leis/regras, análises de dados, "
-            "política, economia ou vídeos de 'entenda o que aconteceu'."
+            "números, política, economia ou vídeos de 'entenda o que aconteceu'."
         ),
-        min_pause_to_cut=0.35,
+        min_pause_to_cut=0.32,
         segment_pad_before=0.05,
         segment_pad_after=0.06,
-        merge_gap=0.22,
+        merge_gap=0.20,
         allow_punch_zoom=True,
-        default_zoom_scale=1.10,
-        max_zoom_events=6,
+        default_zoom_scale=1.12,
+        max_zoom_events=14,
+        zoom_cadence_seconds=3.8,
         eye_line_ratio=0.36,
-        color_filter="eq=contrast=1.06:saturation=1.02",
+        color_filter="eq=contrast=1.06:saturation=1.03",
         audio_denoise=True,
+        default_music_db=-24.0,
+        use_sfx=True,
         font_name="DejaVu Sans",
         font_size=60,
         bold=True,
@@ -183,26 +199,27 @@ STYLE_CATALOG: dict[StyleId, StyleSpec] = {
         border_style=1,
         outline_width=4.5,
         shadow_depth=3.0,
-        primary_color="&H00FFFFFF",      # branco forte
+        primary_color="&H00FFFFFF",
         highlight_color="&H0015CCFA",    # amarelo manchete (#FACC15 em BGR)
         emphasis_color="&H004444EF",     # vermelho alerta (#EF4444 em BGR)
-        outline_color="&H00000000",      # contorno preto sólido
+        outline_color="&H00000000",
         back_color="&H99000000",
         word_pop_animation=True,
         karaoke_highlight=True,
         use_headline_hook=True,
-        headline_bg_color="&H1509090B",  # tarja jornalística escura
+        headline_bg_color="&H1509090B",
         headline_accent_color="&H0015CCFA",
         headline_text_color="&H00FFFFFF",
         use_callout_cards=True,
+        max_callout_cards=5,
     ),
     "dinamico_retencao": StyleSpec(
         id="dinamico_retencao",
         display_name="Dinâmico Alta Retenção (Tipografia Cinética)",
         short_description=(
             "Ritmo acelerado para público frio: jump-cuts secos sem pausas mortas, "
-            "punch-in zooms frequentes (1.14x), legendas grandes palavra-por-palavra "
-            "com efeito pop-in elástico e cor vibrante."
+            "punch-in zooms muito frequentes (1.14x), legendas grandes palavra-por-palavra "
+            "com efeito pop-in elástico, trilha energética e SFX."
         ),
         best_when=(
             "Vídeos curtos (15–40s), listas rápidas, ganchos provocativos, "
@@ -214,10 +231,13 @@ STYLE_CATALOG: dict[StyleId, StyleSpec] = {
         merge_gap=0.14,
         allow_punch_zoom=True,
         default_zoom_scale=1.14,
-        max_zoom_events=9,
+        max_zoom_events=16,
+        zoom_cadence_seconds=3.0,
         eye_line_ratio=0.33,
         color_filter="eq=contrast=1.07:saturation=1.08",
         audio_denoise=True,
+        default_music_db=-22.0,
+        use_sfx=True,
         font_name="DejaVu Sans",
         font_size=68,
         bold=True,
@@ -228,10 +248,10 @@ STYLE_CATALOG: dict[StyleId, StyleSpec] = {
         border_style=1,
         outline_width=5.5,
         shadow_depth=3.5,
-        primary_color="&H00FFFFFF",      # branco forte
+        primary_color="&H00FFFFFF",
         highlight_color="&H0045F9C0",    # verde-limão / neon vibrante (BGR)
         emphasis_color="&H0015CCFA",     # amarelo forte (BGR)
-        outline_color="&H00000000",      # contorno preto espesso
+        outline_color="&H00000000",
         back_color="&HAA000000",
         word_pop_animation=True,
         karaoke_highlight=True,
@@ -239,7 +259,8 @@ STYLE_CATALOG: dict[StyleId, StyleSpec] = {
         headline_bg_color="&H20000000",
         headline_accent_color="&H0045F9C0",
         headline_text_color="&H00FFFFFF",
-        use_callout_cards=False,
+        use_callout_cards=True,
+        max_callout_cards=3,
     ),
 }
 
@@ -260,8 +281,8 @@ def format_catalog_for_prompt() -> str:
         lines.append(
             f"- `{spec.id}` ({spec.display_name}): {spec.short_description} "
             f"Ideal para: {spec.best_when} "
-            f"(corta pausas > {spec.min_pause_to_cut}s, zoom={spec.default_zoom_scale}x, "
+            f"(corta pausas > {spec.min_pause_to_cut}s, zoom={spec.default_zoom_scale}x a cada ~{spec.zoom_cadence_seconds:.0f}s, "
             f"headline={'sim' if spec.use_headline_hook else 'não'}, "
-            f"cards={'sim' if spec.use_callout_cards else 'não'})."
+            f"cards=até {spec.max_callout_cards}, sfx={'sim' if spec.use_sfx else 'não'})."
         )
     return "\n".join(lines)

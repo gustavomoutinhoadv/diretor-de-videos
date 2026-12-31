@@ -176,7 +176,15 @@ class EditPlan(BaseModel):
     )
     callout_cards: list[CalloutCard] = Field(
         default_factory=list,
-        description="Até 3 cartões rápidos de destaque (usados em Clean Editorial ou Caption News).",
+        description="Até 5 cartões rápidos de destaque (usados em Clean Editorial ou Caption News).",
+    )
+    selected_music_track: Optional[str] = Field(
+        default=None,
+        description="Nome exato do arquivo de trilha escolhido da pasta 04_Trilhas (ou 'none' se sem música).",
+    )
+    music_mood: str = Field(
+        default="editorial_suave",
+        description="Clima musical recomendado para o fundo (ex.: editorial_suave, jornalistico_pulso, dinamico_leve).",
     )
     target_platform_notes: str = Field(
         default="",
@@ -217,4 +225,5 @@ class PipelineResult(BaseModel):
     report_path: str
     chosen_style: StyleId
     style_rationale: str
+    music_track_used: Optional[str] = None
     qc: QCReport

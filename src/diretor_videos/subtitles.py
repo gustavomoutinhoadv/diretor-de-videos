@@ -240,17 +240,18 @@ def generate_ass_subtitles(
         hook_text = escape_ass_text(
             plan.headline_hook.upper() if style.uppercase else plan.headline_hook
         )
-        if style.id == "caption_news":
+        badge_label = "DESTAQUE" if style.id == "caption_news" else ("INSIGHT" if style.id == "clean_editorial" else None)
+        if badge_label:
             lines.append(
                 f"Dialogue: 3,{format_ass_time(0.05)},{format_ass_time(hook_end)},"
-                f"Badge,,0,0,0,,{{\\fad(120,180)}}DESTAQUE"
+                f"Badge,,0,0,0,,{{\\fad(120,180)\\fscx90\\fscy90\\t(0,140,\\fscx100\\fscy100)}}{badge_label}"
             )
         lines.append(
             f"Dialogue: 2,{format_ass_time(0.05)},{format_ass_time(hook_end)},"
-            f"Headline,,0,0,0,,{{\\fad(120,200)}}{hook_text}"
+            f"Headline,,0,0,0,,{{\\fad(120,200)\\fscx92\\fscy92\\t(0,160,\\fscx100\\fscy100)}}{hook_text}"
         )
 
-    # 2. Callout Cards editoriais (Clean Editorial / Caption News)
+    # 2. Callout Cards editoriais (Clean Editorial / Caption News / Dinâmico)
     if style.use_callout_cards and plan.callout_cards:
         for card in plan.callout_cards:
             mapped_intervals = mapper.map_interval(card.start, card.end)
@@ -267,11 +268,11 @@ def generate_ass_subtitles(
                 badge_txt = escape_ass_text(card.badge.upper())
                 lines.append(
                     f"Dialogue: 3,{format_ass_time(cs)},{format_ass_time(ce)},"
-                    f"Badge,,0,0,0,,{{\\fad(100,150)}}{badge_txt}"
+                    f"Badge,,0,0,0,,{{\\fad(100,150)\\fscx90\\fscy90\\t(0,130,\\fscx100\\fscy100)}}{badge_txt}"
                 )
             lines.append(
                 f"Dialogue: 2,{format_ass_time(cs)},{format_ass_time(ce)},"
-                f"Callout,,0,0,0,,{{\\fad(100,150)}}{card_txt}"
+                f"Callout,,0,0,0,,{{\\fad(100,160)\\fscx94\\fscy94\\t(0,140,\\fscx100\\fscy100)}}{card_txt}"
             )
 
     # 3. Legendas sincronizadas palavra-por-palavra

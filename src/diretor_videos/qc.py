@@ -116,6 +116,7 @@ def write_director_report(
     trends: TrendRadar,
     reframe: ReframePlan,
     qc: QCReport,
+    music_track_name: Optional[str] = None,
 ) -> Path:
     """Escreve relatório legível explicando todas as decisões do Diretor de Vídeos."""
     style = get_style_spec(plan.chosen_style)
@@ -137,6 +138,7 @@ def write_director_report(
 - **Categoria identificada:** `{plan.content_category}`
 - **Vídeo final:** `{output_video.name}` ({qc.width}x{qc.height} @ {qc.fps:.0f}fps)
 - **Duração:** `{qc.original_duration:.1f}s` (cru) → **`{qc.final_duration:.1f}s`** (editado · economizou `{qc.time_saved_seconds:.1f}s`)
+- **Trilha sonora (auto-ducking):** {f'`{music_track_name}` ({plan.music_mood})' if music_track_name else 'Sem trilha de fundo'}
 
 ---
 
@@ -153,6 +155,7 @@ def write_director_report(
 - **Manchete inicial (Hook):** {f'`{plan.headline_hook}`' if plan.headline_hook else 'Desativada (estilo orgânico)'}
 - **Segmentos mantidos:** `{len(plan.keep_segments)}` cortes limpos
 - **Punch-in zooms:** `{len(plan.zoom_events)}` momentos
+- **Cartões editoriais:** `{len(plan.callout_cards)}` cartões
 - **Palavras em destaque:** {', '.join(plan.emphasis_words[:12]) if plan.emphasis_words else 'Nenhum'}
 - **Enquadramento 9:16:** detector `{reframe.detector_used}` (rosto detectado em `{reframe.face_detected_ratio * 100:.0f}%` dos frames, centro `{reframe.face_center_x:.2f}, {reframe.face_center_y:.2f}`)
 

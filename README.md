@@ -10,13 +10,16 @@ Robô modular em Python focado **exclusivamente na edição automática** de ví
 2. **Transcrição palavra por palavra (`gemini-transcribe-1`):** obtém timestamps exatos de cada palavra falada em `pt-BR` (com fallback opcional para `faster-whisper` na GPU do Colab).
 3. **Cérebro Diretor (`gemini-helium` com Structured Output):**
    * **Limpa erros de gravação:** se você errou uma frase e recomeçou, descarta o take ruim e mantém o take limpo; remove silêncios mortos sem picotar sílabas.
-   * **Escolhe o melhor estilo sozinho** cruzando sua fala com as tendências atuais entre 4 estilos:
-     * `nativo_facetime` — Nativo / Hyper-Personal (FaceTime)
-     * `clean_editorial` — Clean Editorial (Clean OS / Minimalista)
+   * **Prioriza estilos produzidos** por padrão (`PREFERENCIA_EDICAO = "produzido"`), escolhendo entre:
+     * `clean_editorial` — Clean Editorial / Clean OS *(padrão preferido para explicações e autoridade)*
      * `caption_news` — Caption News / Jornalístico (Dossiê)
      * `dinamico_retencao` — Dinâmico Alta Retenção (Tipografia Cinética)
-4. **Enquadramento inteligente 9:16:** detecta seu rosto (MediaPipe / OpenCV), centraliza com suavização de câmera e ancora os *punch-in zooms* nos seus olhos.
-5. **Renderização FFmpeg + Voz `-14 LUFS` + Legendas dentro das *Safe Zones*:** usa GPU NVIDIA (`h264_nvenc`) automaticamente quando disponível no Colab, normaliza o áudio da voz e garante que nenhuma legenda fique escondida atrás dos botões do Instagram/TikTok.
+     * `nativo_facetime` — Nativo / Hyper-Personal (FaceTime)
+   * **Cadência frequente de movimentos:** *punch-in zooms* automáticos a cada 3–4,5s ancorados no rosto + cartões editoriais animados.
+4. **Trilha Sonora Sem Direitos Autorais (`04_Trilhas`) + Auto-Ducking + SFX Sutis:**
+   * Na primeira execução, o robô cria automaticamente 4 trilhas instrumentais **100% livres de direitos autorais (CC0)** em `04_Trilhas` — e você pode adicionar suas próprias músicas royalty-free lá.
+   * Mixagem profissional com **sidechain auto-ducking** (a música abaixa suavemente quando você fala) e micro-efeitos sonoros (*whoosh* / *pop*) nas transições.
+5. **Enquadramento inteligente 9:16 + Renderização FFmpeg em 2 estágios + `-14 LUFS`:** usa GPU NVIDIA (`h264_nvenc`) automaticamente no Colab, normaliza a voz e garante legendas dentro das *safe zones* do Instagram/TikTok.
 6. **Auto-Auditoria (QC) + Relatório do Diretor:** verifica resolução 1080×1920, volume LUFS, duração e *safe zones*, e salva um relatório Markdown explicando cada decisão.
 
 ---
@@ -29,6 +32,7 @@ Robô modular em Python focado **exclusivamente na edição automática** de ví
    * `Meu Drive/DiretorDeVideos/01_Entrada` ← **solte aqui seus vídeos crus do celular**
    * `Meu Drive/DiretorDeVideos/02_Prontos` ← **pegue aqui os vídeos 9:16 prontos + relatórios**
    * `Meu Drive/DiretorDeVideos/03_Processados` ← originais já editados são movidos para cá
+   * `Meu Drive/DiretorDeVideos/04_Trilhas` ← **trilhas sem direitos autorais** (já vem com 4 trilhas CC0 prontas; solte mais `.mp3` aqui quando quiser)
    * `Meu Drive/DiretorDeVideos/cache` ← cache semanal do Radar de Tendências
 
 ---

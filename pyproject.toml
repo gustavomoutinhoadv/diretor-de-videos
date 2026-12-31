@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "diretor-de-videos"
-version = "0.1.0"
+version = "0.2.0"
 description = "Robô Diretor de Vídeos com Gemini para edição automática, legendas animadas e enquadramento 9:16 para Instagram Reels e TikTok (pronto para Google Colab + Google Drive)."
 readme = "README.md"
 requires-python = ">=3.10"
